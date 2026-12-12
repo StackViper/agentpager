@@ -1,3 +1,4 @@
+import json
 import time
 import tomllib
 import unittest
@@ -87,3 +88,42 @@ class RunnerTest(unittest.TestCase):
     def test_claude_summary_uses_result_field(self):
         out = '{"type":"result","result":"Added 3 tests","session_id":"s","total_cost_usd":0.12}'
         self.assertEqual(runners.summarize("claude", out), "Added 3 tests\n\n(cost $0.12)")
+
+
+class OpenCodeServerTest(unittest.TestCase):
+    def test_drives_session_and_returns_text(self):
+        from agentpager.runners import OpenCodeServer
+
+        calls = []
+
+        class Resp:
+            def __init__(self, body):
+                self.body = json.dumps(body).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def read(self):
+                return self.body
+
+        def opener(req, timeout):
+            calls.append((req.get_method(), req.full_url.split(":", 2)[2].split("/", 1)[1], req.headers))
+            path = req.full_url
+            if path.endswith("/session") and req.get_method() == "GET":
+                return Resp([])
+            if path.endswith("/session"):
+                return Resp({"id": "ses_1"})
+            return Resp({"info": {"cost": 0.03}, "parts": [{"type": "reasoning", "text": "hmm"},
+                                                           {"type": "text", "text": "Added /health"}]})
+
+        srv = OpenCodeServer.__new__(OpenCodeServer)
+        srv.port, srv._open, srv._auth = 4999, opener, "Basic x"
+        srv.proc = type("P", (), {"poll": lambda self: None})()
+        rc, text = srv.run("add a health endpoint", 60)
+        self.assertEqual(rc, 0)
+        self.assertEqual(text, "Added /health\n\n(cost $0.03)")
+        self.assertEqual([c[1] for c in calls], ["session", "session", "session/ses_1/message"])
+        self.assertTrue(all(c[2].get("Authorization") == "Basic x" for c in calls))
