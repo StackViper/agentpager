@@ -5,11 +5,13 @@ from .codex import CodexAdapter
 from .copilot import CopilotAdapter
 from .cursor import CursorAdapter
 from .gemini import GeminiAdapter
+from .grok import GrokAdapter
 from .opencode import OpenCodeAdapter
 
 ADAPTERS: dict[str, type[Adapter]] = {
     a.name: a
-    for a in (ClaudeAdapter, CodexAdapter, GeminiAdapter, CursorAdapter, CopilotAdapter, OpenCodeAdapter, AiderAdapter)
+    for a in (ClaudeAdapter, CodexAdapter, GeminiAdapter, CursorAdapter, GrokAdapter, CopilotAdapter,
+              OpenCodeAdapter, AiderAdapter)
 }
 
 

@@ -36,10 +36,11 @@ HEADLESS: dict[str, list[str]] = {
     "gemini": ["gemini", "-p", "{prompt}", "--output-format", "json"],
     "opencode": ["opencode", "serve"],  # driven over HTTP, see OpenCodeServer
     "cursor": ["cursor-agent", "-p", "{prompt}", "--output-format", "text"],
+    "grok": ["grok", "-p", "{prompt}", "--output-format", "json"],
     "copilot": ["copilot", "-p", "{prompt}", "--silent"],
     "aider": ["aider", "--message", "{prompt}"],
 }
-JSON_RESULT_KEY = {"claude": "result", "gemini": "response"}
+JSON_RESULT_KEY = {"claude": "result", "gemini": "response", "grok": "text"}
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)|\r")
 

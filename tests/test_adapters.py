@@ -144,3 +144,50 @@ class OpenCodeTest(unittest.TestCase):
         self.assertIn('"wait": 300', js)
         self.assertIn("permission.asked", js)
         self.assertNotIn("__CONFIG__", js)
+
+
+class GrokTest(unittest.TestCase):
+    a = get_adapter("grok")
+    BASH = {"hook_event_name": "PreToolUse", "hookEventName": "pre_tool_use", "sessionId": "g1", "cwd": "/r",
+            "toolName": "run_terminal_command", "toolInput": {"command": "make deploy"}}
+
+    def test_gate_semantics(self):
+        p = self.a.parse("", self.BASH)
+        self.assertEqual((p.needs_decision, p.event.command_text()), (True, "make deploy"))
+        # No hook output can grant in grok: allow == no objection (always-approve mode runs it).
+        self.assertEqual(self.a.render("", self.BASH, ALLOW).stdout, "")
+        self.assertEqual(json.loads(self.a.render("", self.BASH, DENY).stdout)["decision"], "deny")
+        # At the laptop, timeout, or daemon down → force grok's own prompt.
+        self.assertEqual(json.loads(self.a.render("", self.BASH, DEFER).stdout), {"decision": "ask"})
+        self.assertEqual(json.loads(self.a.render("", self.BASH, None).stdout), {"decision": "ask"})
+
+    def test_read_only_tools_pass_through(self):
+        read = {**self.BASH, "toolName": "read_file"}
+        self.assertIsNone(self.a.parse("", read).event)
+        self.assertEqual(self.a.render("", read, None).stdout, "")
+
+    def test_stop_only_on_end_turn(self):
+        stop = {"hook_event_name": "Stop", "reason": "end_turn", "lastAssistantMessage": "Shipped."}
+        self.assertEqual(self.a.parse("", stop).event.body, "Shipped.")
+        self.assertIsNone(self.a.parse("", {**stop, "reason": "shutdown"}).event)
+
+    def test_claude_hooks_ignore_grok_invocations(self):
+        import io
+
+        from agentpager import hook
+
+        os.environ["GROK_HOOK_EVENT"] = "stop"
+        try:
+            out = hook.run("claude", [], io.StringIO(json.dumps({"hook_event_name": "Stop"})))
+        finally:
+            del os.environ["GROK_HOOK_EVENT"]
+        self.assertEqual(out.stdout, "")
+
+    def test_install_sets_fail_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "agentpager.json")
+            self.a.install("/bin/agentpager hook grok", 300, path, apply=True)
+            pre = json.load(open(path))["hooks"]["PreToolUse"][0]
+            self.assertEqual(pre["matcher"], ".*")
+            self.assertEqual(pre["hooks"][0]["failClosed"], True)
+            self.assertEqual(pre["hooks"][0]["timeout"], 360)

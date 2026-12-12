@@ -34,6 +34,8 @@ def _payload(adapter, args: list[str], stdin) -> tuple[str, dict]:
 
 
 def run(agent: str, args: list[str], stdin=None, client: Client | None = None) -> Output:
+    if agent == "claude" and "GROK_HOOK_EVENT" in os.environ:
+        return Output()  # grok also runs ~/.claude hooks; its own agentpager hooks handle it
     try:
         adapter = get_adapter(agent)
         hook, payload = _payload(adapter, args, stdin)
