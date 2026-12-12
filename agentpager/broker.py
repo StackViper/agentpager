@@ -1,0 +1,166 @@
+"""The heart of the daemon: routes events to channels and brokers approval decisions.
+
+Invariants
+- An approval resolves exactly once: first answer wins, later taps are rejected.
+- Timeouts and errors resolve to `on_timeout` (defer or deny) — never allow.
+- A slow or broken channel cannot delay other channels or the agent beyond the timeout.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+from .models import Decision, Event, Kind, Verdict
+from .policy import Policy
+from .presence import Presence
+from .sessions import Sessions
+from .store import Store
+
+log = logging.getLogger("agentpager.broker")
+
+
+@dataclass
+class _Pending:
+    event: Event
+    done: threading.Event = field(default_factory=threading.Event)
+    verdict: Verdict | None = None
+
+
+class Broker:
+    def __init__(
+        self,
+        store: Store,
+        policy: Policy,
+        presence: Presence,
+        approval_timeout: float = 300,
+        on_timeout: str = "defer",
+        escalate_after: float = 120,
+    ):
+        if on_timeout not in ("defer", "deny"):
+            raise ValueError("on_timeout must be 'defer' or 'deny' (never 'allow')")
+        self.store = store
+        self.policy = policy
+        self.presence = presence
+        self.approval_timeout = approval_timeout
+        self.on_timeout = Decision(on_timeout)
+        self.escalate_after = escalate_after
+        self.channels: list = []
+        self.runner = None  # set by the daemon; channels use it for remote tasks
+        self.sessions = Sessions()  # live `agentpager wrap` sessions you can /say to
+        self._pending: dict[str, _Pending] = {}
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="channel")
+
+    # --- channels ----------------------------------------------------------------
+
+    def add_channel(self, ch) -> None:
+        self.channels.append(ch)
+
+    def _fanout(self, method: str, *args, escalation: bool = False, local_only: bool = False) -> None:
+        for ch in self.channels:
+            if getattr(ch, "escalation", False) != escalation:
+                continue
+            if local_only and getattr(ch, "remote", True):
+                continue
+            self._pool.submit(self._safe_call, ch, method, *args)
+
+    @staticmethod
+    def _safe_call(ch, method: str, *args) -> None:
+        try:
+            getattr(ch, method)(*args)
+        except Exception:  # a broken channel must never take the broker down
+            log.exception("channel %s.%s failed", getattr(ch, "name", ch), method)
+
+    # --- events ------------------------------------------------------------------
+
+    def publish(self, e: Event, force: bool = False) -> None:
+        """Fire-and-forget notification (done / idle / error / info).
+
+        Your phone only buzzes when you're away, unless `force` (e.g. a task you
+        started remotely finished).
+        """
+        self.store.add_event(e)
+        self._fanout("notify", e, local_only=not (force or self.presence.is_away()))
+
+    def request_approval(self, e: Event, wait: float | None = None, force_remote: bool = False) -> Verdict:
+        """Block until a human (or policy/timeout) decides. `force_remote` is for
+        headless runs where there is no terminal to fall back to."""
+        e.kind = Kind.APPROVAL
+        self.store.add_event(e)
+        wait = self.approval_timeout if wait is None else min(wait, self.approval_timeout)
+
+        verdict = self.policy.evaluate(e)
+        if verdict is None and not force_remote and not self.presence.is_away():
+            verdict = Verdict(Decision.DEFER, "you're at the laptop — answer locally", "presence")
+        if verdict is None and not any(getattr(c, "interactive", False) for c in self.channels):
+            verdict = Verdict(Decision.DEFER, "no interactive channel configured", "broker")
+        if verdict is not None:
+            self._record(e, verdict)
+            if verdict.by == "policy" and verdict.decision == Decision.DENY:
+                # tell the human we blocked something (on the phone only if away)
+                self._fanout("resolved", e, verdict, local_only=not (force_remote or self.presence.is_away()))
+            return verdict
+
+        p = _Pending(e)
+        with self._lock:
+            self._pending[e.id] = p
+        self._fanout("ask", e)
+        timer = None
+        if 0 < self.escalate_after < wait:
+            timer = threading.Timer(self.escalate_after, self._escalate, args=(e.id,))
+            timer.daemon = True
+            timer.start()
+        try:
+            answered = p.done.wait(wait)
+        finally:
+            if timer:
+                timer.cancel()
+            with self._lock:
+                self._pending.pop(e.id, None)
+
+        if answered and p.verdict:
+            verdict = p.verdict
+        else:
+            verdict = Verdict(self.on_timeout, f"no answer within {wait:.0f}s", "timeout")
+        self._record(e, verdict)
+        self._fanout("resolved", e, verdict)
+        self._fanout("resolved", e, verdict, escalation=True)
+        return verdict
+
+    def _escalate(self, event_id: str) -> None:
+        with self._lock:
+            p = self._pending.get(event_id)
+        if p and not p.done.is_set():
+            log.info("escalating %s", event_id)
+            self._fanout("ask", p.event, escalation=True)
+
+    def resolve(self, event_id: str, decision: Decision | str, by: str, reason: str = "") -> bool:
+        decision = Decision(decision)
+        if decision == Decision.DEFER:
+            reason = reason or "sent back to the terminal"
+        with self._lock:
+            p = self._pending.get(event_id)
+            if p is None or p.done.is_set():
+                return False
+            p.verdict = Verdict(decision, reason, by)
+            p.done.set()
+        return True
+
+    def pending(self) -> list[Event]:
+        with self._lock:
+            return [p.event for p in self._pending.values()]
+
+    def _record(self, e: Event, v: Verdict) -> None:
+        log.info("%s %s → %s (%s: %s)", e.agent, e.id, v.decision, v.by, v.reason)
+        self.store.add_decision(e.id, v)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            pend = list(self._pending.values())
+        for p in pend:  # unblock hooks so agents fall back to their local prompt
+            p.verdict = Verdict(Decision.DEFER, "daemon shutting down", "broker")
+            p.done.set()
+        self._pool.shutdown(wait=False, cancel_futures=True)
