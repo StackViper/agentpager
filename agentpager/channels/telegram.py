@@ -1,0 +1,283 @@
+"""Telegram bot channel: two-way, outbound-only (long polling), free.
+
+- Approvals arrive as messages with Allow / Deny / At-laptop buttons.
+- Only allow-listed numeric user IDs are obeyed; everything else is dropped.
+- Backlog is discarded on start, so a stale "/run" never executes after a restart.
+- Remote tasks always need a confirm tap and an allow-listed project.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import threading
+import time
+import urllib.request
+
+from ..models import Decision, Event, Kind, Verdict, new_id
+from .base import Channel, detail, headline, verdict_line
+
+log = logging.getLogger("agentpager.telegram")
+
+HELP = """<b>agentpager</b>
+/status – what's running, what's waiting
+/pending – re-send open approvals
+/run &lt;project&gt; [@agent] &lt;task&gt; – start a task
+/tasks – recent tasks · /cancel &lt;id&gt;
+/sessions – live wrapped agents · /say [id] &lt;text&gt; – type into one
+/projects – allow-listed projects
+/away · /home · /auto – where approvals go
+Plain text = /run in your default project."""
+
+
+def make_api(bot_token: str, opener=urllib.request.urlopen):
+    base = f"https://api.telegram.org/bot{bot_token}/"
+
+    def api(method: str, **params):
+        req = urllib.request.Request(
+            base + method, json.dumps(params).encode(), {"Content-Type": "application/json"}, method="POST"
+        )
+        timeout = params.get("timeout", 0) + 15
+        with opener(req, timeout=timeout) as r:
+            body = json.loads(r.read())
+        if not body.get("ok"):
+            raise RuntimeError(f"telegram {method}: {body.get('description')}")
+        return body["result"]
+
+    return api
+
+
+class TelegramChannel(Channel):
+    name = "telegram"
+    interactive = True
+
+    def __init__(self, api, allowed_user_ids: list[int], projects: dict | None = None,
+                 default_agent: str = "claude", default_project: str = ""):
+        super().__init__()
+        if not allowed_user_ids:
+            raise ValueError("telegram needs allowed_user_ids (run `agentpager setup telegram`)")
+        self.api = api
+        self.allowed = {int(u) for u in allowed_user_ids}
+        self.projects = projects or {}
+        self.default_agent = default_agent
+        self.default_project = default_project or (next(iter(self.projects)) if len(self.projects) == 1 else "")
+        self._sent: dict[str, list[tuple[int, int]]] = {}  # event_id → [(chat_id, message_id)]
+        self._drafts: dict[str, tuple[float, str, str, str]] = {}  # id → (ts, agent, project, prompt)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._offset = 0
+
+    # --- outbound ----------------------------------------------------------------
+
+    def _send(self, text: str, buttons: list[list[tuple[str, str]]] | None = None, event_id: str = "") -> None:
+        for chat_id in self.allowed:
+            params = {"chat_id": chat_id, "text": text[:4000], "parse_mode": "HTML",
+                      "disable_web_page_preview": True}
+            if buttons:
+                params["reply_markup"] = {
+                    "inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]
+                }
+            msg = self.api("sendMessage", **params)
+            if event_id:
+                with self._lock:
+                    self._sent.setdefault(event_id, []).append((chat_id, msg["message_id"]))
+
+    @staticmethod
+    def _fmt(e: Event) -> str:
+        text = f"<b>{html.escape(headline(e))}</b>"
+        d = detail(e, 1500)
+        if d:
+            text += f"\n<pre>{html.escape(d)}</pre>" if e.kind == Kind.APPROVAL else f"\n{html.escape(d)}"
+        return text
+
+    def notify(self, e: Event) -> None:
+        self._send(self._fmt(e))
+
+    def ask(self, e: Event) -> None:
+        self._send(
+            self._fmt(e) + f"\n<i>id {e.id}</i>",
+            [[("✅ Allow", f"a|{e.id}|allow"), ("⛔ Deny", f"a|{e.id}|deny")],
+             [("↩️ I'll answer at the laptop", f"a|{e.id}|defer")]],
+            event_id=e.id,
+        )
+
+    def resolved(self, e: Event, v: Verdict) -> None:
+        with self._lock:
+            sent = self._sent.pop(e.id, [])
+        if not sent and v.by == "policy":
+            self._send(self._fmt(e) + f"\n{html.escape(verdict_line(v))}")
+            return
+        for chat_id, message_id in sent:
+            try:
+                self.api("editMessageText", chat_id=chat_id, message_id=message_id, parse_mode="HTML",
+                         text=self._fmt(e) + f"\n{html.escape(verdict_line(v))}")
+            except Exception:
+                log.debug("could not edit message %s", message_id, exc_info=True)
+
+    # --- inbound -----------------------------------------------------------------
+
+    def start(self, broker) -> None:
+        super().start(broker)
+        try:  # drop backlog: only act on messages sent after the daemon started
+            last = self.api("getUpdates", offset=-1, timeout=0)
+            if last:
+                self._offset = last[-1]["update_id"] + 1
+        except Exception:
+            log.warning("telegram: could not reach API at startup; will keep retrying")
+        threading.Thread(target=self._poll, name="telegram-poll", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _poll(self) -> None:
+        backoff = 1.0
+        while not self._stop.is_set():
+            try:
+                updates = self.api("getUpdates", offset=self._offset, timeout=50,
+                                   allowed_updates=["message", "callback_query"])
+                backoff = 1.0
+            except Exception as exc:
+                log.debug("telegram poll error: %s", exc)
+                self._stop.wait(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            for u in updates:
+                self._offset = u["update_id"] + 1
+                try:
+                    self.handle_update(u)
+                except Exception:
+                    log.exception("telegram: failed to handle update")
+
+    def handle_update(self, u: dict) -> None:
+        if "callback_query" in u:
+            cq = u["callback_query"]
+            if cq["from"]["id"] not in self.allowed:
+                log.warning("telegram: rejected button press from user %s", cq["from"]["id"])
+                return
+            answer = self._on_button(cq.get("data", ""))
+            self.api("answerCallbackQuery", callback_query_id=cq["id"], text=answer)
+            return
+        msg = u.get("message") or {}
+        sender = (msg.get("from") or {}).get("id")
+        if sender not in self.allowed:
+            if sender is not None:
+                log.warning("telegram: ignored message from non-allow-listed user %s", sender)
+            return
+        text = (msg.get("text") or "").strip()
+        if text:
+            reply = self._on_text(text)
+            if reply:
+                buttons = None
+                if isinstance(reply, tuple):
+                    reply, buttons = reply
+                self.api("sendMessage", chat_id=msg["chat"]["id"], text=reply, parse_mode="HTML",
+                         **({"reply_markup": {"inline_keyboard": [[{"text": t, "callback_data": d}
+                                                                   for t, d in row] for row in buttons]}}
+                            if buttons else {}))
+
+    def _on_button(self, data: str) -> str:
+        parts = data.split("|")
+        if len(parts) == 3 and parts[0] == "a":
+            _, event_id, decision = parts
+            ok = self.broker.resolve(event_id, Decision(decision), by="telegram")
+            return {"allow": "Allowed ✅", "deny": "Denied ⛔", "defer": "Left for the terminal"}[decision] \
+                if ok else "Already answered or expired"
+        if len(parts) == 3 and parts[0] == "t":
+            _, draft_id, action = parts
+            with self._lock:
+                draft = self._drafts.pop(draft_id, None)
+            if not draft or time.time() - draft[0] > 600:
+                return "That request expired — send it again"
+            if action != "go":
+                return "Cancelled"
+            _, agent, project, prompt = draft
+            try:
+                task = self.broker.runner.submit(agent, project, prompt, requested_by="telegram")
+            except Exception as exc:
+                self._send(f"❌ Could not start: {html.escape(str(exc))}")
+                return "Failed"
+            self._send(f"🚀 Started <b>{html.escape(agent)}</b> in <b>{html.escape(project)}</b> "
+                       f"(task <code>{task.id}</code>)")
+            return "Started"
+        return "Unknown button"
+
+    def _on_text(self, text: str):
+        cmd, _, rest = text.partition(" ")
+        cmd = cmd.split("@")[0].lower()  # "/status@mybot" → "/status"
+        b = self.broker
+        if cmd in ("/start", "/help"):
+            return HELP
+        if cmd in ("/away", "/home", "/auto"):
+            b.presence.set_mode({"/away": "away", "/home": "present", "/auto": "auto"}[cmd])
+            return f"Presence: {html.escape(b.presence.describe())}"
+        if cmd == "/status":
+            pend = b.pending()
+            running = [t for t in (b.runner.list() if b.runner else []) if t["status"] == "running"]
+            lines = [f"<b>Presence</b>: {html.escape(b.presence.describe())}",
+                     f"<b>Waiting on you</b>: {len(pend)}"]
+            lines += [f"• {html.escape(headline(e))} <code>{e.id}</code>" for e in pend]
+            lines.append(f"<b>Running tasks</b>: {len(running)}")
+            lines += [f"• {html.escape(t['agent'])} in {html.escape(t['project'])}: "
+                      f"{html.escape(t['prompt'][:60])} <code>{t['id']}</code>" for t in running]
+            return "\n".join(lines)
+        if cmd == "/pending":
+            pend = b.pending()
+            for e in pend:
+                self.ask(e)
+            return None if pend else "Nothing waiting on you 🎉"
+        if cmd == "/projects":
+            if not self.projects:
+                return "No projects allow-listed. Add them under [projects] in ~/.agentpager/config.toml"
+            return "\n".join(f"• <b>{html.escape(k)}</b> → <code>{html.escape(v)}</code>"
+                             for k, v in self.projects.items())
+        if cmd == "/tasks":
+            ts = b.runner.list() if b.runner else []
+            return "\n".join(f"• <code>{t['id']}</code> {t['status']} · {html.escape(t['agent'])} · "
+                             f"{html.escape(t['project'])}: {html.escape(t['prompt'][:50])}" for t in ts[:10]) \
+                or "No tasks yet"
+        if cmd == "/cancel":
+            ok = b.runner.cancel(rest.strip()) if b.runner else False
+            return "Cancelled" if ok else "No running task with that id"
+        if cmd == "/sessions":
+            ss = b.sessions.list()
+            return "\n".join(f"• <code>{s['id']}</code> {html.escape(s['name'])} in "
+                             f"{html.escape(s['cwd'].rsplit('/', 1)[-1])}" for s in ss) \
+                or "No wrapped sessions. Start one with <code>agentpager wrap -- &lt;agent&gt;</code>"
+        if cmd == "/say":
+            ss = b.sessions.list()
+            sid, _, text = rest.partition(" ")
+            if sid not in {s["id"] for s in ss}:
+                if len(ss) != 1:
+                    return "Usage: <code>/say &lt;session&gt; &lt;message&gt;</code> — see /sessions"
+                sid, text = ss[0]["id"], rest
+            if not text.strip():
+                return "What should I type?"
+            return "⌨️ Sent" if b.sessions.say(sid, text.strip()) else "That session is gone"
+        if cmd == "/run":
+            return self._draft(rest)
+        if cmd.startswith("/"):
+            return "Unknown command.\n\n" + HELP
+        if not self.default_project:
+            return "Which project? Use <code>/run &lt;project&gt; &lt;task&gt;</code> — see /projects"
+        return self._draft(f"{self.default_project} {text}")
+
+    def _draft(self, rest: str):
+        words = rest.split()
+        if len(words) < 2:
+            return "Usage: <code>/run &lt;project&gt; [@agent] &lt;task&gt;</code>"
+        project, words = words[0], words[1:]
+        agent = self.default_agent
+        if words[0].startswith("@"):
+            agent, words = words[0][1:], words[1:]
+        prompt = " ".join(words).strip()
+        if project not in self.projects:
+            return f"Unknown project <b>{html.escape(project)}</b>. See /projects"
+        if not prompt:
+            return "What should it do?"
+        draft_id = new_id()
+        with self._lock:
+            self._drafts[draft_id] = (time.time(), agent, project, prompt)
+        return (f"Run <b>{html.escape(agent)}</b> in <b>{html.escape(project)}</b>?\n"
+                f"<pre>{html.escape(prompt[:1500])}</pre>",
+                [[("🚀 Run", f"t|{draft_id}|go"), ("Cancel", f"t|{draft_id}|no")]])
