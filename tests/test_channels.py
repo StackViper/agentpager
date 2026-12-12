@@ -106,3 +106,22 @@ class TelegramTest(unittest.TestCase):
         self.assertFalse(self.broker.presence.is_away())
         self.tg.handle_update(msg("/away"))
         self.assertTrue(self.broker.presence.is_away())
+
+
+class TelegramVoiceNoteTest(unittest.TestCase):
+    def test_voice_note_becomes_confirmable_draft(self):
+        api = FakeTelegram()
+        api.download = lambda file_id: b"OggS..."
+        heard = []
+        tg = TelegramChannel(api, [ME], projects={"app": "/tmp"},
+                             transcribe=lambda audio, name: heard.append(audio) or "add dark mode")
+        b = make_broker(channels=[tg])
+        b.runner = FakeRunner()
+        tg.handle_update({"update_id": 5, "message": {"from": {"id": ME}, "chat": {"id": ME},
+                                                      "voice": {"file_id": "F1", "duration": 3}}})
+        tg.stop()
+        self.assertEqual(heard, [b"OggS..."])
+        texts = [p.get("text", "") for m, p in api.sent if m == "sendMessage"]
+        self.assertIn("add dark mode", texts[0])
+        self.assertIn("Run <b>claude</b> in <b>app</b>", texts[-1])
+        self.assertEqual(b.runner.submitted, [])  # still needs the confirm tap

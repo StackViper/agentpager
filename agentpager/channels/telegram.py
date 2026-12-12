@@ -45,6 +45,14 @@ def make_api(bot_token: str, opener=urllib.request.urlopen):
             raise RuntimeError(f"telegram {method}: {body.get('description')}")
         return body["result"]
 
+    def download(file_id: str, max_bytes: int = 20 << 20) -> bytes:
+        f = api("getFile", file_id=file_id)
+        if f.get("file_size", 0) > max_bytes:
+            raise ValueError("file too large")
+        with opener(f"https://api.telegram.org/file/bot{bot_token}/{f['file_path']}", timeout=60) as r:
+            return r.read(max_bytes + 1)[:max_bytes]
+
+    api.download = download
     return api
 
 
@@ -53,11 +61,12 @@ class TelegramChannel(Channel):
     interactive = True
 
     def __init__(self, api, allowed_user_ids: list[int], projects: dict | None = None,
-                 default_agent: str = "claude", default_project: str = ""):
+                 default_agent: str = "claude", default_project: str = "", transcribe=None):
         super().__init__()
         if not allowed_user_ids:
             raise ValueError("telegram needs allowed_user_ids (run `agentpager setup telegram`)")
         self.api = api
+        self.transcribe = transcribe  # (audio_bytes, filename) -> text, for voice notes
         self.allowed = {int(u) for u in allowed_user_ids}
         self.projects = projects or {}
         self.default_agent = default_agent
@@ -165,6 +174,9 @@ class TelegramChannel(Channel):
                 log.warning("telegram: ignored message from non-allow-listed user %s", sender)
             return
         text = (msg.get("text") or "").strip()
+        voice = msg.get("voice") or msg.get("audio")
+        if voice and not text:
+            text = self._transcribe(msg["chat"]["id"], voice)
         if text:
             reply = self._on_text(text)
             if reply:
@@ -175,6 +187,24 @@ class TelegramChannel(Channel):
                          **({"reply_markup": {"inline_keyboard": [[{"text": t, "callback_data": d}
                                                                    for t, d in row] for row in buttons]}}
                             if buttons else {}))
+
+    def _transcribe(self, chat_id: int, voice: dict) -> str:
+        """Voice note → text. The text then goes through the normal flow, so a task
+        still needs a confirm tap — which also catches transcription mistakes."""
+        if not self.transcribe:
+            self.api("sendMessage", chat_id=chat_id,
+                     text="Voice notes need speech-to-text: set [voice] elevenlabs_api_key in the config.")
+            return ""
+        try:
+            audio = self.api.download(voice["file_id"])
+            text = (self.transcribe(audio, "voice.ogg") or "").strip()
+        except Exception as exc:
+            log.warning("voice note transcription failed: %s", exc)
+            self.api("sendMessage", chat_id=chat_id, text="Couldn't transcribe that voice note, try again or type it.")
+            return ""
+        if text:
+            self.api("sendMessage", chat_id=chat_id, parse_mode="HTML", text=f"🎙️ <i>{html.escape(text)}</i>")
+        return text
 
     def _on_button(self, data: str) -> str:
         parts = data.split("|")

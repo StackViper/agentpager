@@ -45,6 +45,20 @@ DEFAULTS: dict = {
             "bot_token": "",
             "allowed_user_ids": [],
         },
+        "voice": {
+            "enabled": False,
+            "to_number": "",            # your phone, E.164 (+91…)
+            "phone_number_id": "",      # ElevenLabs id of your imported Twilio number
+            "approver_agent_id": "",    # set by `agentpager setup voice`
+            "dispatcher_agent_id": "",  # set by `agentpager setup voice` (inbound tasks)
+            "pin": "",                  # spoken PIN required for phoned-in tasks
+            "allowed_callers": [],      # defaults to [to_number]
+            "quiet_hours": "23:00-07:00",
+            "max_calls_per_hour": 6,
+        },
+    },
+    "elevenlabs": {
+        "api_key": "",                  # also enables Telegram voice notes (speech-to-text)
     },
     "projects": {},
     "tasks": {

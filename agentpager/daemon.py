@@ -150,12 +150,27 @@ def build_channels(cfg: dict) -> list:
         from .channels.ntfy import NtfyChannel
 
         out.append(NtfyChannel(n["server"], n["topic"], n["reply_topic"], config.hmac_key(), n.get("token", "")))
+    el_key = cfg["elevenlabs"].get("api_key", "")
     t = ch_cfg["telegram"]
     if t.get("enabled"):
         from .channels.telegram import TelegramChannel, make_api
 
+        transcribe = None
+        if el_key:
+            from .elevenlabs import ElevenLabs
+
+            transcribe = ElevenLabs(el_key).transcribe
         out.append(TelegramChannel(make_api(t["bot_token"]), t["allowed_user_ids"], cfg["projects"],
-                                   cfg["tasks"]["default_agent"], cfg["tasks"].get("default_project", "")))
+                                   cfg["tasks"]["default_agent"], cfg["tasks"].get("default_project", ""),
+                                   transcribe=transcribe))
+    v = ch_cfg["voice"]
+    if v.get("enabled"):
+        from .channels.voice import VoiceChannel
+        from .elevenlabs import ElevenLabs
+
+        provider = ElevenLabs(el_key, v["phone_number_id"], v["approver_agent_id"], v.get("dispatcher_agent_id", ""))
+        out.append(VoiceChannel(provider, v["to_number"], v.get("quiet_hours", ""), v.get("max_calls_per_hour", 6),
+                                v.get("pin", ""), v.get("allowed_callers") or None, cfg["tasks"]["default_agent"]))
     return out
 
 
