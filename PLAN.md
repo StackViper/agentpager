@@ -4,7 +4,7 @@
 > buzzes (and, if you ignore it, rings). You answer from wherever you are — approve,
 > deny, or hand it the next job.
 
-Status: **v0.1 — Phases 0–2 implemented; Phase 3 (voice) next** · Last updated: 2026-12-12
+Status: **v0.2: Phases 0–3 implemented, Phase 4 partly (service, voice notes)** · Last updated: 2026-12-12
 
 ---
 
@@ -42,7 +42,9 @@ agent** with a consistent safety model.
 | D2 | **Three integration tiers**: native hooks → notify-only hooks → universal PTY wrapper | Precise where agents allow it, still works for *any* TUI agent | Hooks only (misses agents without hooks) |
 | D3 | Hook process **long-polls** the local daemon for a decision | Hooks are short-lived processes; the daemon owns state, channels, timers | Hook talks to phone directly (no shared state, no escalation) |
 | D4 | **Fail to local, never to allow**: daemon down / timeout / error ⇒ "no decision" so the agent shows its normal terminal prompt | A paging tool must never widen permissions | Fail-open to allow |
-| D5 | **Outbound-only networking** by default (Telegram long-poll, ntfy subscribe) | No exposed port on the laptop, works behind NAT/campus Wi-Fi | Webhooks + tunnel (only for voice, opt-in) |
+| D5 | **Outbound-only networking**, voice included (Telegram long-poll, ntfy subscribe, ElevenLabs conversation polling) | No exposed port on the laptop, works behind NAT/campus Wi-Fi | Webhooks + tunnel (Twilio TwiML callbacks) |
+| D10 | Voice outcomes read from the call's **structured data-collection analysis** after it ends | No webhook needed; the decision is a typed field, not free text | Live server-tool webhook during the call (needs a public URL) |
+| D11 | Calls are **escalation-only** (after `escalate_after`), with quiet hours and an hourly cap | Calls cost money and attention; push is enough most of the time | Call on every approval |
 | D6 | **Presence detection** (macOS HID idle time) | When you're at the laptop, prompts stay local and instant; when away, they go to the phone | Always remote (annoying), always local (useless) |
 | D7 | Remote task starts are **allow-listed projects only**, need a confirm tap, and run with the agent's *normal* permission mode | Remote code execution is the highest-risk feature; approvals still route to you | Free-form path + bypass flags |
 | D8 | Python 3.11+ stdlib only, daemon speaks plain JSON over localhost HTTP with a bearer token | Zero deps; protocol is language-neutral so a Go single-binary rewrite is a drop-in later | Node + native `node-pty` (native build, supply chain) |
@@ -70,9 +72,9 @@ agent** with a consistent safety model.
                                          outbound only         │
                          ┌──────────────────┬──────────────────┼──────────────┐
                          ▼                  ▼                  ▼              │
-                   Telegram bot         ntfy push         Voice (Phase 3)     │
-                   (2-way: approve,     (approve via      Twilio/ElevenLabs   │
-                    /run tasks)          action buttons)  needs tunnel, opt-in│
+                   Telegram bot         ntfy push         Voice calls         │
+                   (2-way: approve,     (approve via      ElevenLabs agent +  │
+                    /run, voice notes)   action buttons)  Twilio number      │
                          └──────────────────┴──────────────────┘              │
                                           your phone ◀─────────────────────────┘
 ```
@@ -96,8 +98,9 @@ agent ◀─ adapter renders decision in that agent's native format
 | Claude Code | 1 native hooks | `PermissionRequest` hook | `Stop`, `Notification` | `claude -p` |
 | Gemini CLI | 1 native hooks | `BeforeTool` hook | `AfterAgent` / `Notification` | `gemini -p` |
 | Cursor CLI | 1 native hooks | `beforeShellExecution` / `beforeMCPExecution` | `stop` | `cursor-agent -p` |
+| Grok Build CLI | 1 native hooks (gate) | `PreToolUse` + always-approve mode (`ask` when present) | `Stop` | `grok -p` |
 | Copilot CLI | 1 native hooks | `preToolUse` | session end | `copilot -p` |
-| OpenCode | 1 plugin | `permission.ask` plugin hook | `session.idle` | `opencode run` |
+| OpenCode | 1 plugin | `permission.asked` event + server reply API | `session.status` idle | private `opencode serve` |
 | Codex CLI | 2 notify | via PTY wrapper | `notify` (turn complete) | `codex exec` |
 | Aider | 2 notify | via PTY wrapper | `--notifications-command` | `aider --message` |
 | Anything else | 3 PTY wrapper | prompt detection + keystroke injection | silence detection | — |
@@ -128,11 +131,11 @@ vendor docs; each adapter has fixture tests so contract drift breaks CI, not use
 
 | Phase | Scope | Exit criteria |
 |-------|-------|---------------|
-| **0 Core** | daemon, broker, policy, presence, store, CLI, console channel, tests | Approval round-trip via CLI in < 1s; unit tests green |
-| **1 Phone + Claude** | ntfy + Telegram channels, Claude Code adapter, `install` with backup, `doctor` | Real `claude` run approved from phone; done notification with summary |
-| **2 All agents** | Gemini, Cursor, Copilot, OpenCode, Codex, Aider adapters; PTY wrapper; remote `/run` | Each adapter has fixture tests; wrapper approves a y/n prompt end-to-end |
-| **3 Voice** | Escalation to phone call (Twilio + ElevenLabs agent), cloudflared tunnel, Twilio signature check, PIN | Unanswered approval rings phone; "yes" on call resolves it |
-| **4 Product** | launchd service, menu-bar status, voice-note tasks (Whisper), ACP client tier, single-binary build | One-command install on a fresh Mac |
+| **0 Core** ✅ | daemon, broker, policy, presence, store, CLI, console channel, tests | Approval round-trip via CLI in < 1s; unit tests green |
+| **1 Phone + Claude** ✅ | ntfy + Telegram channels, Claude Code adapter, `install` with backup, `doctor` | Real `claude` run approved from phone; done notification with summary |
+| **2 All agents** ✅ | Gemini, Cursor, Copilot, OpenCode, Codex, Aider adapters; PTY wrapper; remote `/run` | Each adapter has fixture tests; wrapper approves a y/n prompt end-to-end |
+| **3 Voice** ✅ | Escalation call (ElevenLabs agent + Twilio number), phoned-in tasks (PIN, caller allow-list, read-back), quiet hours, call cap, `setup voice`, `test --call` | Unanswered approval rings phone; "allow" on call resolves it |
+| **4 Product** (partly done) | ✅ launchd/systemd service + keep-awake, ✅ Telegram voice notes (Scribe), ✅ grok adapter, ✅ OpenCode serve driver · ⏳ menu-bar status, ACP client tier, single-binary build | One-command install on a fresh Mac |
 
 ## 8. Risks
 

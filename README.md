@@ -1,14 +1,16 @@
 # agentpager
 
-**Your coding agents keep working while you're away. When one needs you, your phone buzzes.**
-Approve or deny from the notification, get a summary when it's done, and hand it the next
-task — for Claude Code, Codex, Gemini CLI, Cursor, Copilot CLI, OpenCode, Aider, and any
-other terminal agent.
+**Your coding agents keep working while you're away. When one needs you, your phone buzzes,
+and if you ignore it, it rings.** Approve or deny from the notification or the call, get a
+summary when it's done, and hand it the next task by text, voice note or phone call. Works with
+Claude Code, Codex, Gemini CLI, Cursor, Grok Build, Copilot CLI, OpenCode, Aider, and any other
+terminal agent.
 
 ```
  agent needs permission ──▶ agentpager ──▶ 📱 "Claude wants to run: npm install"  [Allow] [Deny]
  agent finishes         ──▶ agentpager ──▶ 📱 "✅ Claude finished · my-app — All 42 tests pass"
  you, from the bus      ──▶ /run my-app add a /health endpoint ──▶ agent starts on your laptop
+ nobody answered (2 min)──▶ agentpager ──▶ ☎️  "Claude needs your permission to … Allow or deny?"
 ```
 
 - **One pager for every agent.** Native hooks where the agent supports them, a PTY wrapper for everything else.
@@ -16,9 +18,10 @@ other terminal agent.
 - **Knows when you're there.** At the laptop, prompts stay local; walk away, they go to your phone.
 - **Zero dependencies.** Python 3.11+ standard library only.
 
-> Status: early (v0.1). Claude Code and the PTY wrapper are verified end-to-end against real
-> processes; other adapters are built against each vendor's published hook contract and covered
-> by fixture tests. See [PLAN.md](PLAN.md) for the design and roadmap.
+> Status: v0.2. Claude Code, the PTY wrapper and the OpenCode server driver are verified
+> end-to-end against real processes. The other adapters and the ElevenLabs client are built
+> against each vendor's published contracts and covered by fixture tests. See [PLAN.md](PLAN.md)
+> for the design and [docs/agent-contracts.md](docs/agent-contracts.md) for what's verified.
 
 ## Quick start
 
@@ -49,12 +52,17 @@ Run `agentpager test` to send a test notification, and `agentpager doctor` to ch
 | Codex CLI | `agentpager install codex` → `~/.codex/hooks.json` (trust once via `/hooks`) | ✅ | ✅ | ✅ `codex exec` |
 | Gemini CLI | `agentpager install gemini` → `BeforeTool`, `AfterAgent` | ✅ | ✅ | ✅ `gemini -p` |
 | Cursor agent CLI | `agentpager install cursor` → `~/.cursor/hooks.json` | ✅ shell + MCP | ⚠️ CLI may not fire `stop` | ✅ `cursor-agent -p` |
+| Grok Build CLI | `agentpager install grok` → `~/.grok/hooks/agentpager.json` | ✅ in always-approve mode² | ✅ | ✅ `grok -p` |
 | Copilot CLI | `agentpager install copilot` → `~/.copilot/hooks/agentpager.json` | ✅ | ✅ | ✅ `copilot -p` |
-| OpenCode | `agentpager install opencode` → generated plugin | ✅ | ✅ | ✅ `opencode run`¹ |
+| OpenCode | `agentpager install opencode` → generated plugin | ✅ | ✅ | ✅ private `opencode serve`¹ |
 | Aider | `agentpager install aider` → `--notifications-command` | via `wrap` | ✅ | ✅ `aider --message` |
 | **Anything else** | `agentpager wrap -- <command>` | ✅ y/n and numbered menus | ✅ | — |
 
-¹ `opencode run` auto-rejects permission prompts; tools run only within OpenCode's own allow rules.
+¹ `opencode run` auto-rejects permission prompts, so remote tasks drive a private, password-protected
+`opencode serve` instead and the plugin routes its prompts to your phone.
+² Grok hooks can block but not grant. Set `[ui] permission_mode = "always-approve"` in `~/.grok/config.toml`
+and agentpager becomes the gate: phone decides when you're away, grok's own prompt appears when you're
+at the laptop or anything fails, and a crashed hook denies (`failClosed`).
 Exact per-agent contracts and sources: [docs/agent-contracts.md](docs/agent-contracts.md).
 
 `install` is always a dry run first: it shows a diff, keeps a timestamped backup, is idempotent,
@@ -83,7 +91,41 @@ types into a wrapped session.
 /sessions · /say [id] <text>       type into a wrapped agent
 /projects            allow-listed projects
 /away · /home · /auto              where approvals go
+🎙️ voice note          transcribed, then same as typing it
 ```
+
+## Phone calls
+
+If an approval sits unanswered on your phone for `escalate_after` seconds (default 2 min), agentpager
+**calls you**: *"Hi, it's agentpager. Claude needs your permission to use Bash: npm publish, in my-app.
+Allow or deny?"* Say "allow" or "deny" and the agent continues. You can also **call your number** and
+dictate a task: the voice agent asks for your PIN, the project and the task, reads it back, and starts it.
+
+Calls run on the [ElevenLabs Agents Platform](https://elevenlabs.io/agents) with a Twilio number. agentpager
+reads each call's structured outcome back over the API after it ends, so it still needs no webhook,
+tunnel or open port.
+
+```bash
+# 1. Buy a Twilio number and import it in ElevenLabs (Agents → Phone numbers), or pass --twilio-* below
+# 2. Create the two voice agents and save everything to the config:
+export ELEVENLABS_API_KEY=...            # keeps the key out of shell history
+agentpager setup voice --to +9198XXXXXXXX --pin 4821
+agentpager test --call                   # rings you; say "allow" or "deny"
+```
+
+Guard rails: calls are escalation-only, never for things you've already answered, with quiet hours
+(`23:00-07:00` by default) and a cap of 6 calls an hour. A phoned-in task starts only if the caller ID
+is allow-listed, the PIN matches, the project is allow-listed, and you confirmed the read-back. You then get
+a push with `/cancel <id>`. Project *names* (not paths) are sent to ElevenLabs so the voice agent can
+recognise them.
+
+Costs: ElevenLabs agent minutes (about $0.08/min after included minutes) plus Twilio telephony. For calls
+to India, Twilio requires a non-Indian number with India Voice Geo Permissions enabled.
+
+### Voice notes
+
+With `[elevenlabs] api_key` set, send the Telegram bot a voice note such as *"in my-app, add dark mode"*.
+It's transcribed (Scribe), shown back to you, and goes through the same confirm-before-run tap.
 
 ## Configuration
 
@@ -93,7 +135,7 @@ types into a wrapped session.
 [daemon]
 approval_timeout = 300   # seconds to wait for your answer
 on_timeout = "defer"     # "defer" → normal terminal prompt, or "deny". Never "allow".
-escalate_after = 120     # seconds before escalation channels (voice, Phase 3) fire
+escalate_after = 120     # seconds before an unanswered approval becomes a phone call
 
 [presence]
 mode = "auto"            # auto (macOS idle time) | away | present
@@ -121,21 +163,30 @@ timeout = 3600
 - Tool input is truncated and obvious secrets (API keys, tokens, JWTs, `password=`) are masked before anything leaves the machine.
 - Every event and decision is recorded in `~/.agentpager/agentpager.db` (`agentpager log`).
 
-## Keeping the laptop awake
+## Run at login
 
-macOS sleeps when the lid closes. Leave it open and on power, and run `caffeinate -dims` alongside the daemon.
+```bash
+agentpager service install    # launchd on macOS, systemd --user on Linux; restarts on crash
+agentpager service status
+```
+
+The service captures your current `PATH` so remote tasks can find `claude`, `codex`, … The daemon also
+holds a `caffeinate` assertion (`[daemon] keep_awake = true`) so the Mac doesn't idle-sleep. Closing the
+lid still sleeps a MacBook unless it's on power with an external display, so leave it open.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -t .   # 43 tests, ~4s, no network
+python3 -m unittest discover -s tests -t .   # 65 tests, ~5s, no network
 ```
 
 Layout: `agentpager/broker.py` (decisions and invariants), `daemon.py` (local API),
-`adapters/` (one file per agent), `channels/` (ntfy, Telegram, console), `runners.py`
-(remote tasks), `wrap.py` (PTY tier), `hook.py` (the process agents invoke).
+`adapters/` (one file per agent), `channels/` (ntfy, Telegram, voice, console), `elevenlabs.py`
+(calls and speech-to-text), `runners.py` (remote tasks), `wrap.py` (PTY tier), `service.py`
+(launchd/systemd), `hook.py` (the process agents invoke).
 
 ## Roadmap
 
-- **Phase 3: voice.** Unanswered approvals escalate to a phone call (Twilio + ElevenLabs), with a spoken "yes" resolving them.
-- **Phase 4.** launchd service, menu-bar status, voice-note tasks, Agent Client Protocol (ACP) client tier, single-binary build.
+- Agent Client Protocol (ACP) client tier: drive any ACP agent with structured permission requests.
+- macOS menu-bar status item and a single-binary build.
+- Claude Code Channels (research preview): inject prompts into an already-running session.
