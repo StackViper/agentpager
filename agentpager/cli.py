@@ -17,13 +17,17 @@ AGENTS = ["claude", "codex", "gemini", "cursor", "copilot", "opencode", "aider"]
 AGENT_BINARIES = {"cursor": "cursor-agent"}
 
 
-def self_command(agent: str) -> str:
-    """Absolute command a hook should run, independent of the hook's PATH and cwd."""
+def self_argv() -> list[str]:
+    """Absolute argv for agentpager itself, independent of PATH and cwd."""
     exe = shutil.which("agentpager")
     if exe:
-        return f"{shlex.quote(exe)} hook {agent}"
-    script = Path(__file__).resolve().parent.parent / "bin" / "agentpager"
-    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} hook {agent}"
+        return [exe]
+    return [sys.executable, str(Path(__file__).resolve().parent.parent / "bin" / "agentpager")]
+
+
+def self_command(agent: str) -> str:
+    """Shell command an agent's hook should run."""
+    return shlex.join([*self_argv(), "hook", agent])
 
 
 def _client():
@@ -138,6 +142,13 @@ def cmd_install(a, uninstall: bool = False) -> int:
         print(adapter.uninstall(a.settings, apply=a.yes))
     else:
         print(adapter.install(self_command(a.agent), int(cfg["daemon"]["approval_timeout"]), a.settings, apply=a.yes))
+    return 0
+
+
+def cmd_service(a) -> int:
+    from . import service
+
+    print({"install": service.install, "uninstall": service.uninstall, "status": service.status}[a.action]())
     return 0
 
 
@@ -269,6 +280,10 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--yes", action="store_true", help="actually write (a backup is kept)")
         s.add_argument("--settings", help="override the agent's settings file path")
         s.set_defaults(fn=fn)
+
+    s = sub.add_parser("service", help="run the daemon at login (launchd / systemd --user)")
+    s.add_argument("action", choices=["install", "uninstall", "status"])
+    s.set_defaults(fn=cmd_service)
 
     s = sub.add_parser("wrap", help="run ANY agent under a PTY that relays prompts to your phone")
     s.add_argument("--name", default="")

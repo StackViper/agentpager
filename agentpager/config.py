@@ -15,6 +15,7 @@ DEFAULTS: dict = {
         "approval_timeout": 300,  # seconds to wait for a remote answer
         "on_timeout": "defer",     # defer (show local prompt) | deny. Never allow.
         "escalate_after": 120,     # seconds before escalation channels (voice) fire
+        "keep_awake": True,        # macOS: hold a caffeinate assertion while running
     },
     "presence": {
         "mode": "auto",            # auto | away | present

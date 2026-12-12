@@ -182,6 +182,10 @@ def build(cfg: dict) -> tuple[DaemonServer, Broker]:
 
 def serve(cfg: dict) -> None:
     server, broker = build(cfg)
+    if cfg["daemon"].get("keep_awake", True):
+        from .service import keep_awake
+
+        keep_awake()  # exits with us (caffeinate -w <pid>)
     for ch in broker.channels:
         ch.start(broker)
     host, port = server.server_address[:2]
