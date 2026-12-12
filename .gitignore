@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+# local state never belongs in the repo
+.agentpager/
+*.db
+*.log

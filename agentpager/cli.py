@@ -1,0 +1,300 @@
+"""agentpager command line."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import shlex
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from . import __version__, config
+
+AGENTS = ["claude", "codex", "gemini", "cursor", "copilot", "opencode", "aider"]
+AGENT_BINARIES = {"cursor": "cursor-agent"}
+
+
+def self_command(agent: str) -> str:
+    """Absolute command a hook should run, independent of the hook's PATH and cwd."""
+    exe = shutil.which("agentpager")
+    if exe:
+        return f"{shlex.quote(exe)} hook {agent}"
+    script = Path(__file__).resolve().parent.parent / "bin" / "agentpager"
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} hook {agent}"
+
+
+def _client():
+    from .client import Client
+
+    return Client()
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, indent=2) if not isinstance(obj, str) else obj)
+
+
+# --- commands --------------------------------------------------------------------
+
+def cmd_init(a) -> int:
+    p = config.init(force=a.force)
+    cfg = config.load()
+    n = cfg["channels"]["ntfy"]
+    print(f"config: {p}\n")
+    print("Next steps:")
+    print(f"  1. Phone push (quickest): install the ntfy app, subscribe to topic  {n['topic']}")
+    print(f"     then set [channels.ntfy] enabled = true in {p}")
+    print("  2. Two-way chat + remote tasks: agentpager setup telegram --token <BotFather token>")
+    print("  3. Allow-list projects for remote tasks under [projects] (name = \"~/path\")")
+    print("  4. Wire your agents:   agentpager install claude   (dry run; add --yes to apply)")
+    print("  5. Run the daemon:     agentpager daemon")
+    return 0
+
+
+def cmd_daemon(a) -> int:
+    from .daemon import serve
+
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
+    config.init()
+    serve(config.load())
+    return 0
+
+
+def cmd_hook(a) -> int:
+    from .hook import main
+
+    return main(a.agent, a.args)
+
+
+def cmd_status(a) -> int:
+    s = _client().call("GET", "/v1/status")
+    print(f"presence : {s['presence']}")
+    print(f"channels : {', '.join(s['channels'])}")
+    print(f"projects : {', '.join(s['projects']) or '(none allow-listed)'}")
+    print(f"pending  : {len(s['pending'])}")
+    for e in s["pending"]:
+        print(f"  {e['id']}  {e['agent']:<8} {e['tool']:<12} {e.get('tool_input', {}).get('command', '')[:70]}")
+    print(f"tasks    : {len(s['tasks'])} running")
+    for t in s["tasks"]:
+        print(f"  {t['id']}  {t['agent']:<8} {t['project']:<12} {t['prompt'][:60]}")
+    print(f"sessions : {len(s['sessions'])} wrapped")
+    for w in s["sessions"]:
+        print(f"  {w['id']}  {w['name']:<12} {w['cwd']}")
+    return 0
+
+
+def _decide(a, decision: str) -> int:
+    r = _client().call("POST", f"/v1/approvals/{a.id}", {"decision": decision, "by": "cli", "reason": a.reason or ""})
+    print("ok" if r.get("ok") else "not pending (already answered or expired)")
+    return 0 if r.get("ok") else 1
+
+
+def cmd_log(a) -> int:
+    for e in reversed(_client().call("GET", f"/v1/events?limit={a.n}")["events"]):
+        ts = time.strftime("%m-%d %H:%M:%S", time.localtime(e["ts"]))
+        dec = f" → {e['decision']} ({e['decided_by']})" if e.get("decision") else ""
+        print(f"{ts}  {e['id']}  {e['agent']:<8} {e['kind']:<8} {e['title'][:60]}{dec}")
+    return 0
+
+
+def cmd_run(a) -> int:
+    t = _client().call("POST", "/v1/tasks", {"agent": a.agent, "project": a.project, "prompt": " ".join(a.prompt)})
+    print(f"started task {t['id']} ({t['agent']} in {t['project']}); log: {t['log_path']}")
+    return 0
+
+
+def cmd_tasks(a) -> int:
+    for t in _client().call("GET", "/v1/tasks")["tasks"][: a.n]:
+        print(f"{t['id']}  {t['status']:<9} {t['agent']:<8} {t['project']:<12} {t['prompt'][:60]}")
+    return 0
+
+
+def cmd_cancel(a) -> int:
+    ok = _client().call("POST", f"/v1/tasks/{a.id}/cancel", {}).get("ok")
+    print("cancelled" if ok else "no running task with that id")
+    return 0 if ok else 1
+
+
+def cmd_presence(a) -> int:
+    mode = {"home": "present"}.get(a.mode, a.mode)
+    print(_client().call("POST", "/v1/presence", {"mode": mode})["presence"])
+    return 0
+
+
+def cmd_say(a) -> int:
+    ok = _client().call("POST", f"/v1/sessions/{a.session}/say", {"text": " ".join(a.text)}).get("ok")
+    return 0 if ok else 1
+
+
+def cmd_install(a, uninstall: bool = False) -> int:
+    from .adapters import get_adapter
+
+    adapter = get_adapter(a.agent)
+    cfg = config.load()
+    if uninstall:
+        print(adapter.uninstall(a.settings, apply=a.yes))
+    else:
+        print(adapter.install(self_command(a.agent), int(cfg["daemon"]["approval_timeout"]), a.settings, apply=a.yes))
+    return 0
+
+
+def cmd_wrap(a) -> int:
+    from .wrap import main
+
+    argv = a.command[1:] if a.command[:1] == ["--"] else a.command
+    return main(argv, a.name)
+
+
+def cmd_setup_telegram(a) -> int:
+    from .channels.telegram import make_api
+
+    api = make_api(a.token)
+    me = api("getMe")
+    print(f"Bot: @{me['username']}. Open https://t.me/{me['username']} on your phone and send /start …")
+    offset, deadline = 0, time.time() + a.timeout
+    user = None
+    while time.time() < deadline and not user:
+        for u in api("getUpdates", offset=offset, timeout=20, allowed_updates=["message"]):
+            offset = u["update_id"] + 1
+            msg = u.get("message") or {}
+            if (msg.get("text") or "").startswith("/start"):
+                user = msg["from"]
+    if not user:
+        print("Timed out waiting for /start.")
+        return 1
+    api("getUpdates", offset=offset, timeout=0)  # acknowledge
+    cfg = config.load()
+    t = cfg["channels"]["telegram"]
+    t.update(enabled=True, bot_token=a.token,
+             allowed_user_ids=sorted(set(t.get("allowed_user_ids", [])) | {user["id"]}))
+    config.save(cfg)
+    api("sendMessage", chat_id=user["id"], text="✅ agentpager paired. Restart the daemon, then send /help.")
+    print(f"Paired with {user.get('first_name', '')} (id {user['id']}). Restart `agentpager daemon`.")
+    return 0
+
+
+def cmd_test(a) -> int:
+    from .models import Event, Kind
+
+    e = Event(agent="agentpager", kind=Kind.INFO, title="Test notification", body="If you can read this, it works.")
+    _client().call("POST", "/v1/events", {"event": e.to_dict(), "force": True})
+    print("sent (check your phone)")
+    return 0
+
+
+def cmd_doctor(a) -> int:
+    from .client import Client, DaemonError
+
+    ok = True
+    cfg = config.load()
+    print(f"agentpager {__version__} · python {sys.version.split()[0]} · home {config.home()}")
+    print(f"[{'✓' if config.config_path().exists() else '✗'}] config {config.config_path()}")
+    try:
+        s = Client(cfg).call("GET", "/v1/status", timeout=3)
+        print(f"[✓] daemon running · channels: {', '.join(s['channels'])} · {s['presence']}")
+    except DaemonError as exc:
+        ok = False
+        print(f"[✗] {exc}")
+    ch = cfg["channels"]
+    if not (ch["ntfy"]["enabled"] or ch["telegram"]["enabled"]):
+        ok = False
+        print("[✗] no phone channel enabled (ntfy or telegram)")
+    for agent in AGENTS:
+        exe = shutil.which(AGENT_BINARIES.get(agent, agent))
+        print(f"[{'✓' if exe else '·'}] {agent:<9} {exe or 'not installed'}")
+    return 0 if ok else 1
+
+
+# --- parser ------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentpager", description="Page your phone when coding agents need you.")
+    p.add_argument("--version", action="version", version=f"agentpager {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="create ~/.agentpager config, token and ntfy topics")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("daemon", help="run the daemon in the foreground")
+    s.add_argument("-v", "--verbose", action="store_true")
+    s.set_defaults(fn=cmd_daemon)
+
+    s = sub.add_parser("hook", help="(called by agents) relay a hook event")
+    s.add_argument("agent")
+    s.add_argument("args", nargs="*")
+    s.set_defaults(fn=cmd_hook)
+
+    sub.add_parser("status", help="presence, pending approvals, running tasks").set_defaults(fn=cmd_status)
+
+    for name, decision in (("approve", "allow"), ("deny", "deny")):
+        s = sub.add_parser(name, help=f"{name} a pending request")
+        s.add_argument("id")
+        s.add_argument("reason", nargs="?")
+        s.set_defaults(fn=lambda a, d=decision: _decide(a, d))
+
+    s = sub.add_parser("log", help="recent events and decisions")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=cmd_log)
+
+    s = sub.add_parser("run", help="start a headless task in an allow-listed project")
+    s.add_argument("project")
+    s.add_argument("prompt", nargs="+")
+    s.add_argument("--agent", default=None)
+    s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("tasks", help="list tasks")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=cmd_tasks)
+
+    s = sub.add_parser("cancel", help="cancel a running task")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_cancel)
+
+    s = sub.add_parser("presence", help="where approvals go: away | home | auto")
+    s.add_argument("mode", choices=["away", "home", "present", "auto"])
+    s.set_defaults(fn=cmd_presence)
+
+    s = sub.add_parser("say", help="type text into a wrapped session")
+    s.add_argument("session")
+    s.add_argument("text", nargs="+")
+    s.set_defaults(fn=cmd_say)
+
+    for name, fn in (("install", cmd_install), ("uninstall", lambda a: cmd_install(a, uninstall=True))):
+        s = sub.add_parser(name, help=f"{name} agentpager hooks for an agent (dry run unless --yes)")
+        s.add_argument("agent", choices=AGENTS)
+        s.add_argument("--yes", action="store_true", help="actually write (a backup is kept)")
+        s.add_argument("--settings", help="override the agent's settings file path")
+        s.set_defaults(fn=fn)
+
+    s = sub.add_parser("wrap", help="run ANY agent under a PTY that relays prompts to your phone")
+    s.add_argument("--name", default="")
+    s.add_argument("command", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_wrap)
+
+    s = sub.add_parser("setup", help="interactive channel setup")
+    ssub = s.add_subparsers(dest="channel", required=True)
+    t = ssub.add_parser("telegram", help="pair a Telegram bot with your account")
+    t.add_argument("--token", required=True, help="bot token from @BotFather")
+    t.add_argument("--timeout", type=int, default=180)
+    t.set_defaults(fn=cmd_setup_telegram)
+
+    sub.add_parser("test", help="send a test notification to your phone").set_defaults(fn=cmd_test)
+    sub.add_parser("doctor", help="check config, daemon, channels, agents").set_defaults(fn=cmd_doctor)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.fn(args) or 0
+    except Exception as exc:  # friendly one-liners for expected failures
+        from .client import DaemonError
+
+        if isinstance(exc, (DaemonError, ValueError)):
+            print(f"agentpager: {exc}", file=sys.stderr)
+            return 1
+        raise
