@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import __version__, config
 
-AGENTS = ["claude", "codex", "gemini", "cursor", "copilot", "opencode", "aider"]
+AGENTS = ["claude", "codex", "gemini", "cursor", "grok", "copilot", "opencode", "aider"]
 AGENT_BINARIES = {"cursor": "cursor-agent"}
 
 
@@ -187,13 +187,94 @@ def cmd_setup_telegram(a) -> int:
     return 0
 
 
+def cmd_setup_voice(a) -> int:
+    import os
+    import secrets
+
+    from . import elevenlabs as el
+    from .runners import HEADLESS
+
+    key = a.api_key or os.environ.get("ELEVENLABS_API_KEY", "")
+    if not key:
+        print("Pass --api-key or set ELEVENLABS_API_KEY.")
+        return 1
+    api = el.ElevenLabs(key)
+    cfg = config.load()
+    v = cfg["channels"]["voice"]
+
+    number_id = a.phone_number_id or v.get("phone_number_id", "")
+    if not number_id and a.twilio_sid:
+        number_id = api.import_twilio_number(a.twilio_number, a.twilio_sid, a.twilio_token)
+        print(f"imported Twilio number {a.twilio_number} → {number_id}")
+    if not number_id:
+        numbers = api.list_phone_numbers()
+        if len(numbers) != 1:
+            listing = ", ".join(f"{n.get('phone_number')} ({n.get('phone_number_id')})" for n in numbers) or "none"
+            print(f"Pick a phone number with --phone-number-id, or import one with --twilio-*. Found: {listing}")
+            return 1
+        number_id = numbers[0]["phone_number_id"]
+
+    approver = api.agent_body("agentpager approver", el.APPROVER_PROMPT, el.APPROVER_FIRST, el.APPROVER_DATA,
+                              {"agent": "Claude", "action": "run a command", "project": "your project"}, a.voice_id)
+    if v.get("approver_agent_id"):
+        api.update_agent(v["approver_agent_id"], approver)
+        approver_id = v["approver_agent_id"]
+    else:
+        approver_id = api.create_agent(approver)
+    print(f"approval-call agent: {approver_id}")
+
+    dispatcher_id, pin = v.get("dispatcher_agent_id", ""), a.pin or v.get("pin") or ""
+    if not a.no_inbound:
+        pin = pin or f"{secrets.randbelow(10**4):04d}"
+        prompt = el.DISPATCHER_PROMPT.format(projects=", ".join(cfg["projects"]) or "(none configured)",
+                                             agents=", ".join(HEADLESS), default_agent=cfg["tasks"]["default_agent"])
+        dispatcher = api.agent_body("agentpager dispatcher", prompt, el.DISPATCHER_FIRST, el.DISPATCHER_DATA,
+                                    voice_id=a.voice_id, max_seconds=420)
+        if dispatcher_id:
+            api.update_agent(dispatcher_id, dispatcher)
+        else:
+            dispatcher_id = api.create_agent(dispatcher)
+        api.assign_inbound_agent(number_id, dispatcher_id)
+        print(f"inbound task agent: {dispatcher_id} (assigned to your number)")
+
+    v.update(enabled=True, to_number=a.to, phone_number_id=number_id, approver_agent_id=approver_id,
+             dispatcher_agent_id=dispatcher_id, pin=pin)
+    cfg["elevenlabs"]["api_key"] = key
+    config.save(cfg)
+    print(f"\nVoice is set up. Calls go to {a.to}" + (f"; your phone-in PIN is {pin}" if pin else "") + ".")
+    print("Restart the daemon, then try:  agentpager test --call")
+    return 0
+
+
 def cmd_test(a) -> int:
     from .models import Event, Kind
 
+    if a.call:
+        return _test_call()
     e = Event(agent="agentpager", kind=Kind.INFO, title="Test notification", body="If you can read this, it works.")
     _client().call("POST", "/v1/events", {"event": e.to_dict(), "force": True})
     print("sent (check your phone)")
     return 0
+
+
+def _test_call() -> int:
+    from .elevenlabs import ElevenLabs
+
+    cfg = config.load()
+    v = cfg["channels"]["voice"]
+    api = ElevenLabs(cfg["elevenlabs"]["api_key"], v["phone_number_id"], v["approver_agent_id"])
+    cid = api.call_for_approval(v["to_number"], {"agent": "Claude", "project": "agentpager",
+                                                 "action": "run the test command: echo hello"})
+    print(f"calling {v['to_number']} … answer and say allow or deny (conversation {cid})")
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        outcome = api.outcome(cid)
+        if outcome is not None:
+            print(f"you said: {outcome.get('decision') or '(nothing captured)'}")
+            return 0
+        time.sleep(4)
+    print("no result after 5 minutes")
+    return 1
 
 
 def cmd_doctor(a) -> int:
@@ -213,6 +294,23 @@ def cmd_doctor(a) -> int:
     if not (ch["ntfy"]["enabled"] or ch["telegram"]["enabled"]):
         ok = False
         print("[✗] no phone channel enabled (ntfy or telegram)")
+    v = ch["voice"]
+    if v.get("enabled"):
+        missing = [k for k in ("to_number", "phone_number_id", "approver_agent_id") if not v.get(k)]
+        if not cfg["elevenlabs"].get("api_key"):
+            missing.append("[elevenlabs] api_key")
+        ok = ok and not missing
+        print(f"[{'✗' if missing else '✓'}] voice calls → {v.get('to_number') or '?'}"
+              + (f" · missing: {', '.join(missing)}" if missing else
+                 f" · quiet hours {v.get('quiet_hours') or 'off'} · phone-in tasks "
+                 f"{'on' if v.get('dispatcher_agent_id') else 'off'}"))
+    else:
+        print("[·] voice calls off (agentpager setup voice)")
+    print(f"[{'✓' if cfg['elevenlabs'].get('api_key') else '·'}] Telegram voice notes "
+          f"{'on' if cfg['elevenlabs'].get('api_key') else 'off (needs [elevenlabs] api_key)'}")
+    from . import service
+
+    print(f"[·] service: {service.status()}")
     for agent in AGENTS:
         exe = shutil.which(AGENT_BINARIES.get(agent, agent))
         print(f"[{'✓' if exe else '·'}] {agent:<9} {exe or 'not installed'}")
@@ -297,7 +395,21 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--timeout", type=int, default=180)
     t.set_defaults(fn=cmd_setup_telegram)
 
-    sub.add_parser("test", help="send a test notification to your phone").set_defaults(fn=cmd_test)
+    v = ssub.add_parser("voice", help="set up phone calls via ElevenLabs + a Twilio number")
+    v.add_argument("--to", required=True, help="your phone number, E.164 (e.g. +9198xxxxxxxx)")
+    v.add_argument("--api-key", default="", help="ElevenLabs API key (or env ELEVENLABS_API_KEY)")
+    v.add_argument("--phone-number-id", default="", help="ElevenLabs id of an already-imported number")
+    v.add_argument("--twilio-number", default="", help="import this Twilio number (E.164)")
+    v.add_argument("--twilio-sid", default="")
+    v.add_argument("--twilio-token", default="")
+    v.add_argument("--pin", default="", help="PIN for phoned-in tasks (random if omitted)")
+    v.add_argument("--voice-id", default="", help="ElevenLabs voice id (default voice if omitted)")
+    v.add_argument("--no-inbound", action="store_true", help="only outbound approval calls")
+    v.set_defaults(fn=cmd_setup_voice)
+
+    s = sub.add_parser("test", help="send a test notification (or --call to test a phone call)")
+    s.add_argument("--call", action="store_true")
+    s.set_defaults(fn=cmd_test)
     sub.add_parser("doctor", help="check config, daemon, channels, agents").set_defaults(fn=cmd_doctor)
     return p
 
