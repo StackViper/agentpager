@@ -18,7 +18,7 @@ terminal agent.
 - **Knows when you're there.** At the laptop, prompts stay local; walk away, they go to your phone.
 - **Zero dependencies.** Python 3.11+ standard library only.
 
-> Status: v0.2. Claude Code, the PTY wrapper and the OpenCode server driver are verified
+> Status: v0.3. Claude Code, the PTY wrapper and the OpenCode server driver are verified
 > end-to-end against real processes. The other adapters and the ElevenLabs client are built
 > against each vendor's published contracts and covered by fixture tests. See [PLAN.md](PLAN.md)
 > for the design and [docs/agent-contracts.md](docs/agent-contracts.md) for what's verified.
@@ -80,6 +80,48 @@ The wrapper is transparent at the keyboard. When the agent goes quiet on a `(y/n
 the screen hasn't changed and you haven't typed locally since**. From Telegram, `/say <text>`
 types into a wrapped session.
 
+## Smarter approvals
+
+Every approval that reaches your phone looks like this:
+
+```
+🔴 claude wants to use Bash · my-app
+Runs `git push --force origin main` · 🔴 high risk: force-pushes and can overwrite remote history
+📝 src/api.ts +12 −3
+[✅ Allow] [⛔ Deny]
+[♾️ Always allow `npm test` … in my-app]       ← only offered for low/medium risk
+[📄 View diff] [👀 What led here]
+[↩️ I'll answer at the laptop]
+```
+
+- **Risk check:** every request is rated 🟢/🟡/🔴 with a one-line explanation. Offline heuristics
+  are always on; add `[risk] anthropic_api_key` and Claude Haiku writes the summary. The model can
+  raise a risk level but never lower it. Set `auto_allow_low = true` and 🟢 requests stop pinging
+  you while you're away.
+- **Always allow:** one tap remembers the narrowest sensible rule (program + subcommand, scoped to
+  agent and project). Risky programs are remembered only as the exact command. Commands that chain
+  or redirect (`&&`, `|`, `;`, `$(…)`) never match a rule, and hard-deny policy always wins.
+  After you've allowed something twice, the message tells you. Manage rules with `/rules` or
+  `agentpager rules`.
+- **View diff:** the agent's proposed edit is applied to the current file in memory, so you see a
+  real diff with context. It also covers patches and what `git commit` / `git push` would include.
+- **👀 What led here / `/peek`:** the session's recent activity, read from the agent's own transcript
+  (Claude Code, Codex) or the wrapped terminal screen.
+
+## Night shift and the morning report
+
+```
+/queue my-app add pagination to /users      → 🌙 Queue it
+/queue                                       → ⏳ 3 waiting · ▶️ Run now
+… 01:00: queued tasks run one after another, approvals still reach you (or your rules) …
+🌙 Night shift done: 3/3 succeeded in 42 min
+… 09:00 …
+☀️ Morning report: 🚀 Tasks 3 done · $1.20 · 🔐 Approvals 7 — 2 by you · 4 by your rules · 1 auto
+                   💾 Code: my-app 3 commits +240 −31
+```
+
+`/run` also gets a 🌙 **Tonight** button. Times are set in `[nightshift] start_at` and `[digest] at`.
+
 ## Telegram commands
 
 ```
@@ -88,6 +130,10 @@ types into a wrapped session.
 /run <project> [@agent] <task>     start a task (asks you to confirm)
 <plain text>         /run in your default project
 /tasks · /cancel <id>
+/peek [n]            what an agent is doing right now
+/queue [project task]              night-shift queue · /queue run|stop|clear|rm <id>
+/report              the morning report, now
+/rules               your always-allow rules (with remove buttons)
 /sessions · /say [id] <text>       type into a wrapped agent
 /projects            allow-listed projects
 /away · /home · /auto              where approvals go
@@ -152,6 +198,17 @@ my-app = "~/code/my-app"
 default_agent = "claude"
 max_concurrent = 2
 timeout = 3600
+
+[risk]
+anthropic_api_key = ""   # optional: plain-English summaries by Claude Haiku
+auto_allow_low = false   # when away, let 🟢 low-risk requests through without asking
+
+[nightshift]
+start_at = "01:00"       # run the queue daily at this time ("" = only /queue run)
+
+[digest]
+at = "09:00"             # morning report ("" = off)
+send_empty = false
 ```
 
 ## Security model
@@ -177,7 +234,7 @@ lid still sleeps a MacBook unless it's on power with an external display, so lea
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -t .   # 65 tests, ~5s, no network
+python3 -m unittest discover -s tests -t .   # 106 tests, ~10s, no network
 ```
 
 Layout: `agentpager/broker.py` (decisions and invariants), `daemon.py` (local API),
