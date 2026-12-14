@@ -133,6 +133,7 @@ class TaskRunner:
         self._tasks: dict[str, Task] = {}
         self._procs: dict[str, subprocess.Popen] = {}
         self._lock = threading.Lock()
+        self.listeners: list = []  # called with the Task when it finishes (e.g. night shift)
 
     def argv(self, agent: str, prompt: str) -> list[str]:
         if agent not in HEADLESS:
@@ -217,6 +218,11 @@ class TaskRunner:
         except Exception:
             log.debug("no diff for task %s", task.id, exc_info=True)
         self.broker.publish(e, force=True)
+        for fn in self.listeners:
+            try:
+                fn(task)
+            except Exception:
+                log.exception("task listener failed")
 
     @staticmethod
     def _kill(proc: subprocess.Popen) -> None:

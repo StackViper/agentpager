@@ -28,6 +28,7 @@ HELP = """<b>agentpager</b>
 /tasks – recent tasks · /cancel &lt;id&gt;
 /peek [n] – what an agent is doing right now
 /sessions – live wrapped agents · /say [id] &lt;text&gt; – type into one
+/queue [project task] – night-shift queue · /queue run
 /projects – allow-listed projects
 /rules – your "always allow" rules
 /away · /home · /auto – where approvals go
@@ -268,6 +269,9 @@ class TelegramChannel(Channel):
             labels = {"allow": "Allowed ✅", "deny": "Denied ⛔", "defer": "Left for the terminal",
                       "always": "Allowed, and remembered ♾️"}
             return labels[decision] if ok else "Already answered or expired"
+        if len(parts) == 2 and parts[0] == "q":
+            reply = self._queue_cmd(parts[1])
+            return reply if isinstance(reply, str) else "OK"
         if len(parts) == 2 and parts[0] == "d":
             return self._send_diff(parts[1])
         if len(parts) == 2 and parts[0] == "p":
@@ -281,9 +285,19 @@ class TelegramChannel(Channel):
                 draft = self._drafts.pop(draft_id, None)
             if not draft or time.time() - draft[0] > 600:
                 return "That request expired — send it again"
-            if action != "go":
+            if action not in ("go", "queue"):
                 return "Cancelled"
             _, agent, project, prompt = draft
+            if action == "queue":
+                try:
+                    item = self.broker.nightshift.add(project, prompt, agent, by="telegram")
+                except Exception as exc:
+                    self._send(f"❌ Could not queue: {html.escape(str(exc))}")
+                    return "Failed"
+                n = len(self.broker.nightshift.list(include_finished=False))
+                self._send(f"🌙 Queued <code>{item['id']}</code> ({n} waiting). /queue to see it, "
+                           f"<code>/queue run</code> to start now.")
+                return "Queued"
             try:
                 task = self.broker.runner.submit(agent, project, prompt, requested_by="telegram")
             except Exception as exc:
@@ -356,6 +370,8 @@ class TelegramChannel(Channel):
                     for i, s in enumerate(live[:9], 1)]
             return ("<b>Which one?</b>\n" + "\n".join(rows),
                     [[(f"👀 {i}", f"p|{s['key']}") for i, s in enumerate(live[:9], 1) if len(f"p|{s['key']}") <= 64]])
+        if cmd == "/queue":
+            return self._queue_cmd(rest.strip())
         if cmd == "/sessions":
             ss = b.sessions.list()
             return "\n".join(f"• <code>{s['id']}</code> {html.escape(s['name'])} in "
@@ -379,10 +395,35 @@ class TelegramChannel(Channel):
             return "Which project? Use <code>/run &lt;project&gt; &lt;task&gt;</code> — see /projects"
         return self._draft(f"{self.default_project} {text}")
 
-    def _draft(self, rest: str):
+    def _queue_cmd(self, rest: str):
+        ns = self.broker.nightshift
+        sub, _, arg = rest.partition(" ")
+        if sub == "run":
+            return "🌙 Night shift started" if ns.start(by="telegram") else "Nothing queued (or already running)"
+        if sub == "stop":
+            ns.stop()
+            return "Will stop after the current task"
+        if sub == "clear":
+            return f"Removed {ns.clear()} item(s)"
+        if sub == "rm":
+            return "Removed" if ns.remove(arg.strip()) else "No such queued item"
+        if rest:
+            return self._draft(rest, later=True)
+        items = ns.list()
+        if not items:
+            return ("Night-shift queue is empty. Add with <code>/queue &lt;project&gt; [@agent] &lt;task&gt;</code> "
+                    "or tap 🌙 Tonight on a /run.")
+        icons = {"queued": "⏳", "running": "🏃", "done": "✅", "failed": "❌"}
+        lines = [f"<b>Night shift</b>{' (running)' if ns.running else ''}"]
+        lines += [f"{icons.get(i['status'], '•')} <code>{i['id']}</code> {html.escape(i['project'])} · "
+                  f"{html.escape(i['agent'])}: {html.escape(i['prompt'][:60])}" for i in items[-15:]]
+        return "\n".join(lines), [[("▶️ Run now", "q|run"), ("🧹 Clear", "q|clear")]]
+
+    def _draft(self, rest: str, later: bool = False):
+        """Parse '<project> [@agent] <task>' into a draft that needs a confirm tap."""
         words = rest.split()
         if len(words) < 2:
-            return "Usage: <code>/run &lt;project&gt; [@agent] &lt;task&gt;</code>"
+            return f"Usage: <code>/{'queue' if later else 'run'} &lt;project&gt; [@agent] &lt;task&gt;</code>"
         project, words = words[0], words[1:]
         agent = self.default_agent
         if words[0].startswith("@"):
@@ -395,6 +436,11 @@ class TelegramChannel(Channel):
         draft_id = new_id()
         with self._lock:
             self._drafts[draft_id] = (time.time(), agent, project, prompt)
+        if later:
+            return (f"Queue <b>{html.escape(agent)}</b> in <b>{html.escape(project)}</b> for the night shift?\n"
+                    f"<pre>{html.escape(prompt[:1500])}</pre>",
+                    [[("🌙 Queue it", f"t|{draft_id}|queue"), ("Cancel", f"t|{draft_id}|no")]])
         return (f"Run <b>{html.escape(agent)}</b> in <b>{html.escape(project)}</b>?\n"
                 f"<pre>{html.escape(prompt[:1500])}</pre>",
-                [[("🚀 Run", f"t|{draft_id}|go"), ("Cancel", f"t|{draft_id}|no")]])
+                [[("🚀 Run", f"t|{draft_id}|go"), ("🌙 Tonight", f"t|{draft_id}|queue"),
+                  ("Cancel", f"t|{draft_id}|no")]])

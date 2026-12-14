@@ -57,6 +57,8 @@ class Broker:
         self.auto_allow_low = auto_allow_low
         self.channels: list = []
         self.runner = None  # set by the daemon; channels use it for remote tasks
+        self.nightshift = None  # set by the daemon: queued tasks for later
+        self.scheduler = None
         self.sessions = Sessions()  # live `agentpager wrap` sessions you can /say to
         self.rules = RuleBook(store)  # "always allow" rules learned from your answers
         self._diffs: OrderedDict[str, str] = OrderedDict()  # event id → diff text (most recent 50)

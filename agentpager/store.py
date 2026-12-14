@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, created REAL, json TEXT);
 CREATE TABLE IF NOT EXISTS approvals_seen (key TEXT PRIMARY KEY, count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS nightshift (id TEXT PRIMARY KEY, created REAL, json TEXT);
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
@@ -92,6 +94,28 @@ class Store:
         with self._lock:
             row = self._db.execute("SELECT count FROM approvals_seen WHERE key = ?", (key,)).fetchone()
             return row[0] if row else 0
+
+    def save_queue_item(self, item: dict) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO nightshift VALUES (?,?,?)",
+                             (item["id"], item["created"], json.dumps(item)))
+
+    def delete_queue_item(self, item_id: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM nightshift WHERE id = ?", (item_id,))
+
+    def load_queue(self) -> list[dict]:
+        with self._lock:
+            return [json.loads(r[0]) for r in self._db.execute("SELECT json FROM nightshift ORDER BY created")]
+
+    def get_kv(self, key: str) -> str | None:
+        with self._lock:
+            row = self._db.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+            return row[0] if row else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, value))
 
     def tasks(self, limit: int = 20) -> list[dict]:
         with self._lock:

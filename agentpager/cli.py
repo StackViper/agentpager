@@ -139,6 +139,26 @@ def cmd_peek(a) -> int:
     return 0
 
 
+def cmd_queue(a) -> int:
+    c = _client()
+    if a.action == "add":
+        if len(a.args) < 2:
+            print("usage: agentpager queue add <project> <task…> [--agent X]")
+            return 2
+        item = c.call("POST", "/v1/queue", {"project": a.args[0], "prompt": " ".join(a.args[1:]), "agent": a.agent})
+        print(f"queued {item['id']}: {item['agent']} in {item['project']}")
+    elif a.action == "rm":
+        print("removed" if c.call("POST", f"/v1/queue/{a.args[0]}/delete", {}).get("ok") else "no such item")
+    elif a.action in ("run", "stop", "clear"):
+        print(c.call("POST", f"/v1/queue/{a.action}", {}))
+    else:
+        r = c.call("GET", "/v1/queue")
+        print(f"night shift: {'running' if r['running'] else 'idle'}")
+        for i in r["items"]:
+            print(f"  {i['id']}  {i['status']:<7} {i['agent']:<8} {i['project']:<12} {i['prompt'][:60]}")
+    return 0
+
+
 def cmd_log(a) -> int:
     for e in reversed(_client().call("GET", f"/v1/events?limit={a.n}")["events"]):
         ts = time.strftime("%m-%d %H:%M:%S", time.localtime(e["ts"]))
@@ -404,6 +424,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("n", nargs="?", type=int)
     s.add_argument("--lines", type=int, default=15)
     s.set_defaults(fn=cmd_peek)
+
+    s = sub.add_parser("queue", help="night-shift queue: list | add <project> <task> | rm <id> | run | stop | clear")
+    s.add_argument("action", nargs="?", choices=["list", "add", "rm", "run", "stop", "clear"], default="list")
+    s.add_argument("args", nargs="*")
+    s.add_argument("--agent", default="")
+    s.set_defaults(fn=cmd_queue)
 
     s = sub.add_parser("log", help="recent events and decisions")
     s.add_argument("-n", type=int, default=20)

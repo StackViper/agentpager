@@ -57,6 +57,9 @@ DEFAULTS: dict = {
             "max_calls_per_hour": 6,
         },
     },
+    "nightshift": {
+        "start_at": "01:00",            # run queued tasks daily at this time ("" = only on demand)
+    },
     "risk": {
         "anthropic_api_key": "",        # optional: plain-English summaries by Claude (else heuristics only)
         "model": "claude-haiku-5-5",

@@ -17,7 +17,9 @@ from .models import Decision, Event
 from .policy import Policy
 from .presence import Presence
 from .risk import RiskAssessor
+from .nightshift import NightShift
 from .runners import TaskRunner
+from .scheduler import Scheduler
 from .store import Store
 
 log = logging.getLogger("agentpager.daemon")
@@ -78,6 +80,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"rules": b.rules.list()})
         if url.path == "/v1/live":
             return self._reply(200, {"sessions": b.live()})
+        if url.path == "/v1/queue":
+            return self._reply(200, {"items": b.nightshift.list(), "running": b.nightshift.running})
         parts = [unquote(p) for p in url.path.strip("/").split("/")]
         if len(parts) == 4 and parts[:2] == ["v1", "live"] and parts[3] == "peek":
             return self._reply(200, {"lines": b.peek(parts[2], int(q.get("n", ["10"])[0]))})
@@ -120,6 +124,18 @@ class _Handler(BaseHTTPRequestHandler):
                 case ["v1", "presence"]:
                     b.presence.set_mode(body["mode"])
                     return self._reply(200, {"presence": b.presence.describe()})
+                case ["v1", "queue"]:
+                    return self._reply(201, b.nightshift.add(body["project"], body["prompt"], body.get("agent", ""),
+                                                             by=body.get("by", "cli")))
+                case ["v1", "queue", "run"]:
+                    return self._reply(200, {"started": b.nightshift.start(by=body.get("by", "cli"))})
+                case ["v1", "queue", "stop"]:
+                    b.nightshift.stop()
+                    return self._reply(200, {"ok": True})
+                case ["v1", "queue", "clear"]:
+                    return self._reply(200, {"removed": b.nightshift.clear()})
+                case ["v1", "queue", item_id, "delete"]:
+                    return self._reply(200, {"ok": b.nightshift.remove(item_id)})
                 case ["v1", "rules"]:
                     rule = {k: body[k] for k in ("agent", "tool", "match")}
                     rule.update(project=body.get("project") or "*", pattern=body.get("pattern", ""))
@@ -210,6 +226,9 @@ def build(cfg: dict) -> tuple[DaemonServer, Broker]:
     )
     broker.runner = TaskRunner(broker, store, cfg["projects"], cfg["tasks"]["max_concurrent"],
                                cfg["tasks"]["timeout"], home / "tasks")
+    broker.nightshift = NightShift(broker, store, broker.runner, cfg["tasks"]["default_agent"])
+    broker.scheduler = Scheduler(store)
+    broker.scheduler.daily("nightshift", cfg["nightshift"].get("start_at", ""), broker.nightshift.start)
     for ch in build_channels(cfg):
         broker.add_channel(ch)
     server = DaemonServer((d["host"], d["port"]), broker, config.token(), cfg["tasks"]["default_agent"])
@@ -224,6 +243,7 @@ def serve(cfg: dict) -> None:
         keep_awake()  # exits with us (caffeinate -w <pid>)
     for ch in broker.channels:
         ch.start(broker)
+    broker.scheduler.start()
     host, port = server.server_address[:2]
     log.info("agentpager listening on http://%s:%s · channels: %s · %s", host, port,
              ", ".join(c.name for c in broker.channels), broker.presence.describe())
@@ -236,6 +256,7 @@ def serve(cfg: dict) -> None:
     try:
         server.serve_forever()
     finally:
+        broker.scheduler.stop()
         broker.shutdown()
         for ch in broker.channels:
             ch.stop()
