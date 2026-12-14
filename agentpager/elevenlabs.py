@@ -9,10 +9,11 @@ daemon never needs a public webhook.
 from __future__ import annotations
 
 import json
-import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import multipart
 
 BASE = "https://api.elevenlabs.io"
 
@@ -185,13 +186,6 @@ class ElevenLabs:
     # --- speech to text ---------------------------------------------------------------
 
     def transcribe(self, audio: bytes, filename: str = "audio.ogg", model_id: str = "scribe_v3") -> str:
-        boundary = "agentpager" + secrets.token_hex(8)
-        parts = [
-            f'--{boundary}\r\nContent-Disposition: form-data; name="model_id"\r\n\r\n{model_id}\r\n'.encode(),
-            (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-             f"Content-Type: application/octet-stream\r\n\r\n").encode() + audio + b"\r\n",
-            f"--{boundary}--\r\n".encode(),
-        ]
-        r = self._req("POST", "/v1/speech-to-text", raw=b"".join(parts), timeout=120,
-                      content_type=f"multipart/form-data; boundary={boundary}")
+        body, ctype = multipart.encode({"model_id": model_id}, {"file": (filename, audio, "application/octet-stream")})
+        r = self._req("POST", "/v1/speech-to-text", raw=body, timeout=120, content_type=ctype)
         return r.get("text", "")
