@@ -9,7 +9,7 @@ import os
 import signal
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import config
 from .broker import Broker
@@ -76,7 +76,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"sessions": b.sessions.list()})
         if url.path == "/v1/rules":
             return self._reply(200, {"rules": b.rules.list()})
-        parts = url.path.strip("/").split("/")
+        if url.path == "/v1/live":
+            return self._reply(200, {"sessions": b.live()})
+        parts = [unquote(p) for p in url.path.strip("/").split("/")]
+        if len(parts) == 4 and parts[:2] == ["v1", "live"] and parts[3] == "peek":
+            return self._reply(200, {"lines": b.peek(parts[2], int(q.get("n", ["10"])[0]))})
         if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "inbox":
             wait = min(float(q.get("wait", ["25"])[0]), 60)
             msgs = b.sessions.drain(parts[2], wait)
@@ -131,6 +135,8 @@ class _Handler(BaseHTTPRequestHandler):
                 case ["v1", "sessions", sid, "say"]:
                     ok = b.sessions.say(sid, body["text"])
                     return self._reply(200 if ok else 404, {"ok": ok})
+                case ["v1", "sessions", sid, "screen"]:
+                    return self._reply(200, {"ok": b.sessions.set_screen(sid, str(body.get("text", "")))})
                 case ["v1", "sessions", sid, "close"]:
                     b.sessions.close(sid)
                     return self._reply(200, {"ok": True})

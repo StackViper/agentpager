@@ -119,6 +119,26 @@ def cmd_rules(a) -> int:
     return 0
 
 
+def cmd_peek(a) -> int:
+    from urllib.parse import quote
+
+    c = _client()
+    live = c.call("GET", "/v1/live")["sessions"]
+    if not live:
+        print("no active agent sessions")
+        return 0
+    if a.n is None and len(live) > 1:
+        for i, s in enumerate(live, 1):
+            print(f"{i}. {s.get('name') or s['agent']:<10} {s.get('cwd', ''):<40} {s['state']}")
+        print("\nagentpager peek <n> to look at one")
+        return 0
+    s = live[(a.n or 1) - 1]
+    print(f"{s.get('name') or s['agent']} · {s.get('cwd', '')} · {s['state']}\n")
+    for line in c.call("GET", f"/v1/live/{quote(s['key'], safe='')}/peek?n={a.lines}")["lines"]:
+        print(line)
+    return 0
+
+
 def cmd_log(a) -> int:
     for e in reversed(_client().call("GET", f"/v1/events?limit={a.n}")["events"]):
         ts = time.strftime("%m-%d %H:%M:%S", time.localtime(e["ts"]))
@@ -379,6 +399,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prefix", default="", help='e.g. "npm test"')
     s.add_argument("--exact", default="", help="exact command")
     s.set_defaults(fn=cmd_rules)
+
+    s = sub.add_parser("peek", help="what an agent is doing right now")
+    s.add_argument("n", nargs="?", type=int)
+    s.add_argument("--lines", type=int, default=15)
+    s.set_defaults(fn=cmd_peek)
 
     s = sub.add_parser("log", help="recent events and decisions")
     s.add_argument("-n", type=int, default=20)

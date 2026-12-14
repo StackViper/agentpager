@@ -26,6 +26,7 @@ HELP = """<b>agentpager</b>
 /pending – re-send open approvals
 /run &lt;project&gt; [@agent] &lt;task&gt; – start a task
 /tasks – recent tasks · /cancel &lt;id&gt;
+/peek [n] – what an agent is doing right now
 /sessions – live wrapped agents · /say [id] &lt;text&gt; – type into one
 /projects – allow-listed projects
 /rules – your "always allow" rules
@@ -125,8 +126,13 @@ class TelegramChannel(Channel):
             if rule.get("seen", 0) >= 2:
                 text += f"\n💡 You've allowed this {rule['seen']} times before."
             buttons.append([(f"♾️ Always allow {rule['label']}"[:60], f"a|{e.id}|always")])
+        row = []
         if e.meta.get("has_diff"):
-            buttons.append([("📄 View diff", f"d|{e.id}")])
+            row.append(("📄 View diff", f"d|{e.id}"))
+        if e.session_id and len(f"p|{e.agent}:{e.session_id}") <= 64:
+            row.append(("👀 What led here", f"p|{e.agent}:{e.session_id}"))
+        if row:
+            buttons.append(row)
         buttons.append([("↩️ I'll answer at the laptop", f"a|{e.id}|defer")])
         self._send(text + f"\n<i>id {e.id}</i>", buttons, event_id=e.id)
 
@@ -225,6 +231,21 @@ class TelegramChannel(Channel):
             self.api("sendMessage", chat_id=chat_id, parse_mode="HTML", text=f"🎙️ <i>{html.escape(text)}</i>")
         return text
 
+    def _peek_text(self, key: str) -> str:
+        s = next((x for x in self.broker.live() if x["key"] == key), None)
+        lines = self.broker.peek(key, 10)
+        if not s and not lines:
+            return "That session isn't active any more."
+        head = ""
+        if s:
+            ago = int(time.time() - s["last"])
+            when = f"{ago // 60} min ago" if ago >= 60 else "just now"
+            where = (s.get("cwd") or "").rstrip("/").rsplit("/", 1)[-1]
+            head = (f"👀 <b>{html.escape(s.get('name') or s['agent'])}</b> · {html.escape(where)} · "
+                    f"{html.escape(s['state'])} · last activity {when}\n")
+        body = "\n".join(lines) or "(nothing to show yet)"
+        return head + f"<pre>{html.escape(body[-3500:])}</pre>"
+
     def _send_diff(self, event_id: str) -> str:
         text = self.broker.diff_for(event_id)
         if not text:
@@ -249,6 +270,9 @@ class TelegramChannel(Channel):
             return labels[decision] if ok else "Already answered or expired"
         if len(parts) == 2 and parts[0] == "d":
             return self._send_diff(parts[1])
+        if len(parts) == 2 and parts[0] == "p":
+            self._send(self._peek_text(parts[1]))
+            return "👀"
         if len(parts) == 3 and parts[0] == "r" and parts[2] == "rm":
             return "Rule removed" if self.broker.rules.remove(parts[1]) else "Already gone"
         if len(parts) == 3 and parts[0] == "t":
@@ -318,6 +342,20 @@ class TelegramChannel(Channel):
         if cmd == "/cancel":
             ok = b.runner.cancel(rest.strip()) if b.runner else False
             return "Cancelled" if ok else "No running task with that id"
+        if cmd == "/peek":
+            live = b.live()
+            if not live:
+                return "No active agent sessions right now."
+            arg = rest.strip()
+            if arg.isdigit() and 1 <= int(arg) <= len(live):
+                return self._peek_text(live[int(arg) - 1]["key"])
+            if len(live) == 1 and not arg:
+                return self._peek_text(live[0]["key"])
+            rows = [f"{i}. {html.escape(s.get('name') or s['agent'])} · "
+                    f"{html.escape((s.get('cwd') or '').rstrip('/').rsplit('/', 1)[-1])} · {html.escape(s['state'])}"
+                    for i, s in enumerate(live[:9], 1)]
+            return ("<b>Which one?</b>\n" + "\n".join(rows),
+                    [[(f"👀 {i}", f"p|{s['key']}") for i, s in enumerate(live[:9], 1) if len(f"p|{s['key']}") <= 64]])
         if cmd == "/sessions":
             ss = b.sessions.list()
             return "\n".join(f"• <code>{s['id']}</code> {html.escape(s['name'])} in "

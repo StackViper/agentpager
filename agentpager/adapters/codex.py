@@ -42,6 +42,8 @@ class CodexAdapter(ClaudeAdapter):
         return {
             "PermissionRequest": {"matcher": "*", "hooks": [h(approval_timeout + 60)]},
             "Stop": {"hooks": [h(15)]},
+            "SessionStart": {"hooks": [h(10)]},
+            "SessionEnd": {"hooks": [h(3)]},  # Codex caps SessionEnd hooks at 3 s
         }
 
     def install(self, command: str, approval_timeout: int, settings_path: str | None = None, apply: bool = False) -> str:

@@ -31,7 +31,11 @@ class ClaudeAdapter(Adapter):
 
     def parse(self, hook: str, payload: dict) -> Parsed:
         hook = payload.get("hook_event_name") or hook
-        common = dict(agent="claude", session_id=payload.get("session_id", ""), cwd=payload.get("cwd", ""))
+        common = dict(agent="claude", session_id=payload.get("session_id", ""), cwd=payload.get("cwd", ""),
+                      meta={"transcript": payload["transcript_path"]} if payload.get("transcript_path") else {})
+        if hook in ("SessionStart", "SessionEnd"):  # silent: only keeps /peek's list of live sessions current
+            common["meta"].update(silent=True, ended=hook == "SessionEnd")
+            return Parsed(Event(kind=Kind.INFO, title=f"session {hook[7:].lower()}", **common))
         if hook == "PermissionRequest":
             tool = payload.get("tool_name", "")
             ti = payload.get("tool_input") or {}
@@ -76,6 +80,8 @@ class ClaudeAdapter(Adapter):
             "PermissionRequest": {"matcher": "*", "hooks": [h(approval_timeout + 60)]},
             "Notification": {"matcher": "|".join(NOTIFY_TYPES), "hooks": [h(15)]},
             "Stop": {"hooks": [h(15)]},
+            "SessionStart": {"hooks": [h(10)]},
+            "SessionEnd": {"hooks": [h(10)]},
         }
 
     @staticmethod

@@ -60,6 +60,7 @@ class Broker:
         self.sessions = Sessions()  # live `agentpager wrap` sessions you can /say to
         self.rules = RuleBook(store)  # "always allow" rules learned from your answers
         self._diffs: OrderedDict[str, str] = OrderedDict()  # event id → diff text (most recent 50)
+        self._live: dict[str, dict] = {}  # agent sessions seen via hooks, for /peek
         self._pending: dict[str, _Pending] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="channel")
@@ -95,6 +96,9 @@ class Broker:
         Your phone only buzzes when you're away, unless `force` (e.g. a task you
         started remotely finished).
         """
+        self.track(e)
+        if e.meta.get("silent"):
+            return
         self.store.add_event(e)
         self._fanout("notify", e, local_only=not (force or self.presence.is_away()))
 
@@ -102,6 +106,7 @@ class Broker:
         """Block until a human (or policy/timeout) decides. `force_remote` is for
         headless runs where there is no terminal to fall back to."""
         e.kind = Kind.APPROVAL
+        self.track(e)
         self.store.add_event(e)
         wait = self.approval_timeout if wait is None else min(wait, self.approval_timeout)
 
@@ -158,6 +163,9 @@ class Broker:
         else:
             verdict = Verdict(self.on_timeout, f"no answer within {wait:.0f}s", "timeout")
         self._record(e, verdict)
+        with self._lock:
+            if f"{e.agent}:{e.session_id}" in self._live:
+                self._live[f"{e.agent}:{e.session_id}"]["state"] = "working"
         self._fanout("resolved", e, verdict)
         self._fanout("resolved", e, verdict, escalation=True)
         return verdict
@@ -202,6 +210,48 @@ class Broker:
     def diff_for(self, event_id: str) -> str | None:
         with self._lock:
             return self._diffs.get(event_id)
+
+    # --- live sessions (/peek) -------------------------------------------------------
+
+    STATES = {Kind.APPROVAL: "waiting for your approval", Kind.DONE: "finished its turn",
+              Kind.IDLE: "waiting for your input", Kind.ERROR: "hit an error"}
+
+    def track(self, e: Event) -> None:
+        if not e.session_id or any(w["id"] == e.session_id for w in self.sessions.list()):
+            return  # wrapped sessions are tracked by the wrapper itself
+        key = f"{e.agent}:{e.session_id}"
+        with self._lock:
+            for k in [k for k, s in self._live.items() if e.ts - s["last"] > 12 * 3600]:
+                del self._live[k]
+            if e.meta.get("ended"):
+                self._live.pop(key, None)
+                return
+            s = self._live.setdefault(key, {"key": key, "agent": e.agent, "session_id": e.session_id,
+                                            "started": e.ts, "cwd": "", "transcript": ""})
+            s.update(last=e.ts, state=self.STATES.get(e.kind, "working"))
+            s["cwd"] = e.cwd or s["cwd"]
+            s["transcript"] = e.meta.get("transcript") or s["transcript"]
+
+    def live(self) -> list[dict]:
+        """Hook-tracked sessions plus wrapped (PTY) sessions, most recent first."""
+        with self._lock:
+            hooked = [dict(s) for s in self._live.values()]
+        wrapped = [{"key": f"wrap:{w['id']}", "agent": w["agent"], "session_id": w["id"], "cwd": w["cwd"],
+                    "last": w.get("screen_ts", w["started"]), "state": "running (wrapped)", "name": w["name"]}
+                   for w in self.sessions.list()]
+        return sorted(hooked + wrapped, key=lambda s: s["last"], reverse=True)
+
+    def peek(self, key: str, n: int = 10) -> list[str]:
+        if key.startswith("wrap:"):
+            screen = self.sessions.screen(key[5:])
+            return screen.splitlines()[-15:] if screen else []
+        with self._lock:
+            s = self._live.get(key)
+        if not s or not s.get("transcript"):
+            return []
+        from .transcript import tail
+
+        return tail(s["transcript"], n)
 
     def pending(self) -> list[Event]:
         with self._lock:

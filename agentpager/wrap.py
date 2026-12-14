@@ -82,6 +82,7 @@ class Wrapper:
         self.answers: queue.Queue = queue.Queue()  # (event_id, Verdict, out_seq, in_seq, yes, no)
         self.inbox: queue.Queue = queue.Queue()
         self.sid = ""
+        self.pushed_seq, self.pushed_at = -1, 0.0
         self._stop = threading.Event()
 
     # --- daemon side (all best-effort: the wrapper must work with the daemon down) ---
@@ -207,6 +208,11 @@ class Wrapper:
             time.sleep(0.05)
             os.write(fd, b"\r")
             self.in_seq += 1
+
+        if self.sid and self.out_seq != self.pushed_seq and time.time() - self.pushed_at > 5:
+            self.pushed_seq, self.pushed_at = self.out_seq, time.time()  # keep /peek's view fresh
+            threading.Thread(target=self._api, daemon=True, kwargs={"timeout": 2},
+                             args=("POST", f"/v1/sessions/{self.sid}/screen", {"text": screen_text(self.buf, 40)})).start()
 
         silent = time.time() - self.last_out
         if self.pending or silent < self.quiet:

@@ -14,6 +14,7 @@ class Sessions:
         self._lock = threading.Lock()
         self._s: dict[str, dict] = {}
         self._inbox: dict[str, queue.Queue] = {}
+        self._screens: dict[str, str] = {}
 
     def register(self, name: str, agent: str, cwd: str, pid: int = 0) -> str:
         sid = new_id()[:6]
@@ -26,10 +27,23 @@ class Sessions:
         with self._lock:
             self._s.pop(sid, None)
             self._inbox.pop(sid, None)
+            self._screens.pop(sid, None)
 
     def list(self) -> list[dict]:
         with self._lock:
             return list(self._s.values())
+
+    def set_screen(self, sid: str, text: str) -> bool:
+        with self._lock:
+            if sid not in self._s:
+                return False
+            self._s[sid]["screen_ts"] = time.time()
+            self._screens[sid] = text[-8000:]
+            return True
+
+    def screen(self, sid: str) -> str:
+        with self._lock:
+            return self._screens.get(sid, "")
 
     def say(self, sid: str, text: str) -> bool:
         with self._lock:
