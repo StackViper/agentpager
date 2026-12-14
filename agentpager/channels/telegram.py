@@ -27,6 +27,7 @@ HELP = """<b>agentpager</b>
 /tasks – recent tasks · /cancel &lt;id&gt;
 /sessions – live wrapped agents · /say [id] &lt;text&gt; – type into one
 /projects – allow-listed projects
+/rules – your "always allow" rules
 /away · /home · /auto – where approvals go
 Plain text = /run in your default project."""
 
@@ -104,12 +105,15 @@ class TelegramChannel(Channel):
         self._send(self._fmt(e))
 
     def ask(self, e: Event) -> None:
-        self._send(
-            self._fmt(e) + f"\n<i>id {e.id}</i>",
-            [[("✅ Allow", f"a|{e.id}|allow"), ("⛔ Deny", f"a|{e.id}|deny")],
-             [("↩️ I'll answer at the laptop", f"a|{e.id}|defer")]],
-            event_id=e.id,
-        )
+        text = self._fmt(e)
+        buttons = [[("✅ Allow", f"a|{e.id}|allow"), ("⛔ Deny", f"a|{e.id}|deny")]]
+        rule = e.meta.get("rule")
+        if rule:
+            if rule.get("seen", 0) >= 2:
+                text += f"\n💡 You've allowed this {rule['seen']} times before."
+            buttons.append([(f"♾️ Always allow {rule['label']}"[:60], f"a|{e.id}|always")])
+        buttons.append([("↩️ I'll answer at the laptop", f"a|{e.id}|defer")])
+        self._send(text + f"\n<i>id {e.id}</i>", buttons, event_id=e.id)
 
     def resolved(self, e: Event, v: Verdict) -> None:
         with self._lock:
@@ -210,9 +214,14 @@ class TelegramChannel(Channel):
         parts = data.split("|")
         if len(parts) == 3 and parts[0] == "a":
             _, event_id, decision = parts
-            ok = self.broker.resolve(event_id, Decision(decision), by="telegram")
-            return {"allow": "Allowed ✅", "deny": "Denied ⛔", "defer": "Left for the terminal"}[decision] \
-                if ok else "Already answered or expired"
+            remember = decision == "always"
+            ok = self.broker.resolve(event_id, Decision.ALLOW if remember else Decision(decision),
+                                     by="telegram", remember=remember)
+            labels = {"allow": "Allowed ✅", "deny": "Denied ⛔", "defer": "Left for the terminal",
+                      "always": "Allowed, and remembered ♾️"}
+            return labels[decision] if ok else "Already answered or expired"
+        if len(parts) == 3 and parts[0] == "r" and parts[2] == "rm":
+            return "Rule removed" if self.broker.rules.remove(parts[1]) else "Already gone"
         if len(parts) == 3 and parts[0] == "t":
             _, draft_id, action = parts
             with self._lock:
@@ -256,6 +265,17 @@ class TelegramChannel(Channel):
             for e in pend:
                 self.ask(e)
             return None if pend else "Nothing waiting on you 🎉"
+        if cmd == "/rules":
+            rules = b.rules.list()
+            if not rules:
+                return ("No rules yet. Tap ♾️ <b>Always allow</b> on an approval to stop being asked "
+                        "about the same thing.")
+            from ..rules import describe
+
+            lines = [f"<b>{len(rules)} always-allow rule(s)</b>"]
+            lines += [f"• <code>{r['id']}</code> {html.escape(r['agent'])}: {html.escape(describe(r))} "
+                      f"<i>({r.get('hits', 0)} uses)</i>" for r in rules]
+            return "\n".join(lines), [[(f"🗑 {r['id']}", f"r|{r['id']}|rm")] for r in rules[:20]]
         if cmd == "/projects":
             if not self.projects:
                 return "No projects allow-listed. Add them under [projects] in ~/.agentpager/config.toml"

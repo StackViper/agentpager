@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY, created REAL, agent TEXT, project TEXT, status TEXT, json TEXT
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, created REAL, json TEXT);
+CREATE TABLE IF NOT EXISTS approvals_seen (key TEXT PRIMARY KEY, count INTEGER NOT NULL);
 """
 
 
@@ -67,6 +69,29 @@ class Store:
             d["decision"], d["decided_by"] = decision, by
             out.append(d)
         return out
+
+    def save_rule(self, r: dict) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (r["id"], r["created"], json.dumps(r)))
+
+    def delete_rule(self, rule_id: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
+
+    def load_rules(self) -> list[dict]:
+        with self._lock:
+            return [json.loads(r[0]) for r in self._db.execute("SELECT json FROM rules ORDER BY created")]
+
+    def bump_seen(self, key: str) -> int:
+        with self._lock:
+            self._db.execute("INSERT INTO approvals_seen VALUES (?, 1) "
+                             "ON CONFLICT(key) DO UPDATE SET count = count + 1", (key,))
+            return self._db.execute("SELECT count FROM approvals_seen WHERE key = ?", (key,)).fetchone()[0]
+
+    def seen(self, key: str) -> int:
+        with self._lock:
+            row = self._db.execute("SELECT count FROM approvals_seen WHERE key = ?", (key,)).fetchone()
+            return row[0] if row else 0
 
     def tasks(self, limit: int = 20) -> list[dict]:
         with self._lock:

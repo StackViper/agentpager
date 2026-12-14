@@ -33,16 +33,17 @@ def sign(key: bytes, event_id: str, decision: str) -> str:
     return hmac.new(key, f"{event_id}:{decision}".encode(), hashlib.sha256).hexdigest()[:24]
 
 
-def parse_reply(key: bytes, text: str) -> tuple[str, Decision] | None:
+def parse_reply(key: bytes, text: str) -> tuple[str, str] | None:
+    """→ (event_id, "allow" | "deny" | "defer" | "always") if the HMAC checks out."""
     parts = text.strip().split()
     if len(parts) != 3:
         return None
     event_id, decision, sig = parts
-    if decision not in (Decision.ALLOW, Decision.DENY, Decision.DEFER):
+    if decision not in ("allow", "deny", "defer", "always"):
         return None
     if not hmac.compare_digest(sig, sign(key, event_id, decision)):
         return None
-    return event_id, Decision(decision)
+    return event_id, decision
 
 
 class NtfyChannel(Channel):
@@ -103,10 +104,11 @@ class NtfyChannel(Channel):
             "message": detail(e) or "(no details)",
             "priority": PRIORITY[Kind.APPROVAL],
             "tags": TAGS[Kind.APPROVAL],
+            # ntfy shows at most three buttons: "Always" replaces "At laptop" when a rule is possible
             "actions": [
                 self._action("Allow", e, "allow"),
                 self._action("Deny", e, "deny"),
-                self._action("At laptop", e, "defer"),
+                self._action("Always", e, "always") if e.meta.get("rule") else self._action("At laptop", e, "defer"),
             ],
         })
 
@@ -131,7 +133,9 @@ class NtfyChannel(Channel):
             log.warning("ignored unsigned/invalid ntfy reply")
             return False
         event_id, decision = parsed
-        ok = self.broker.resolve(event_id, decision, by="ntfy")
+        remember = decision == "always"
+        ok = self.broker.resolve(event_id, Decision.ALLOW if remember else Decision(decision), by="ntfy",
+                                 remember=remember)
         if not ok:
             log.info("ntfy reply for %s ignored (already resolved or expired)", event_id)
         return ok

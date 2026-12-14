@@ -72,6 +72,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"tasks": b.runner.list()})
         if url.path == "/v1/sessions":
             return self._reply(200, {"sessions": b.sessions.list()})
+        if url.path == "/v1/rules":
+            return self._reply(200, {"rules": b.rules.list()})
         parts = url.path.strip("/").split("/")
         if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "inbox":
             wait = min(float(q.get("wait", ["25"])[0]), 60)
@@ -101,7 +103,7 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._reply(200, v.to_dict())
                 case ["v1", "approvals", event_id]:
                     ok = b.resolve(event_id, Decision(body["decision"]), by=body.get("by", "cli"),
-                                   reason=body.get("reason", ""))
+                                   reason=body.get("reason", ""), remember=bool(body.get("remember")))
                     return self._reply(200 if ok else 409, {"ok": ok})
                 case ["v1", "tasks"]:
                     t = b.runner.submit(body.get("agent") or self.server.default_agent, body["project"],
@@ -112,6 +114,14 @@ class _Handler(BaseHTTPRequestHandler):
                 case ["v1", "presence"]:
                     b.presence.set_mode(body["mode"])
                     return self._reply(200, {"presence": b.presence.describe()})
+                case ["v1", "rules"]:
+                    rule = {k: body[k] for k in ("agent", "tool", "match")}
+                    rule.update(project=body.get("project") or "*", pattern=body.get("pattern", ""))
+                    if rule["match"] not in ("exact", "prefix", "tool"):
+                        raise ValueError("match must be exact, prefix or tool")
+                    return self._reply(201, b.rules.add(rule, body.get("by", "cli")))
+                case ["v1", "rules", rule_id, "delete"]:
+                    return self._reply(200, {"ok": b.rules.remove(rule_id)})
                 case ["v1", "sessions"]:
                     sid = b.sessions.register(body.get("name", ""), body.get("agent", ""),
                                               body.get("cwd", ""), int(body.get("pid", 0)))

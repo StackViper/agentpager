@@ -38,6 +38,7 @@ class Event:
     tool_input: dict = field(default_factory=dict)
     id: str = field(default_factory=new_id)
     ts: float = field(default_factory=time.time)
+    meta: dict = field(default_factory=dict)  # daemon-side annotations: rule suggestion, risk, diff…
 
     def to_dict(self) -> dict:
         d = asdict(self)

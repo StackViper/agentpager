@@ -91,9 +91,32 @@ def cmd_status(a) -> int:
 
 
 def _decide(a, decision: str) -> int:
-    r = _client().call("POST", f"/v1/approvals/{a.id}", {"decision": decision, "by": "cli", "reason": a.reason or ""})
+    r = _client().call("POST", f"/v1/approvals/{a.id}", {"decision": decision, "by": "cli", "reason": a.reason or "",
+                                                         "remember": bool(getattr(a, "always", False))})
     print("ok" if r.get("ok") else "not pending (already answered or expired)")
     return 0 if r.get("ok") else 1
+
+
+def cmd_rules(a) -> int:
+    from .rules import describe
+
+    c = _client()
+    if a.action == "rm":
+        ok = c.call("POST", f"/v1/rules/{a.id}/delete", {}).get("ok")
+        print("removed" if ok else "no such rule")
+        return 0 if ok else 1
+    if a.action == "add":
+        match, pattern = ("prefix", a.prefix) if a.prefix else ("exact", a.exact) if a.exact else ("tool", "")
+        r = c.call("POST", "/v1/rules", {"agent": a.agent, "tool": a.tool, "project": a.project,
+                                         "match": match, "pattern": pattern})
+        print(f"added {r['id']}: {r['agent']} {describe(r)}")
+        return 0
+    rules = c.call("GET", "/v1/rules")["rules"]
+    for r in rules:
+        print(f"{r['id']}  {r['agent']:<8} {describe(r):<40} {r.get('hits', 0)} uses · by {r.get('by', '?')}")
+    if not rules:
+        print("no rules yet — tap “Always allow” on an approval, or: agentpager rules add …")
+    return 0
 
 
 def cmd_log(a) -> int:
@@ -343,7 +366,19 @@ def build_parser() -> argparse.ArgumentParser:
         s = sub.add_parser(name, help=f"{name} a pending request")
         s.add_argument("id")
         s.add_argument("reason", nargs="?")
+        if name == "approve":
+            s.add_argument("--always", action="store_true", help="also remember it as an always-allow rule")
         s.set_defaults(fn=lambda a, d=decision: _decide(a, d))
+
+    s = sub.add_parser("rules", help="list, add or remove always-allow rules")
+    s.add_argument("action", nargs="?", choices=["list", "add", "rm"], default="list")
+    s.add_argument("id", nargs="?", help="rule id (for rm)")
+    s.add_argument("--agent", default="*")
+    s.add_argument("--tool", default="Bash")
+    s.add_argument("--project", default="*")
+    s.add_argument("--prefix", default="", help='e.g. "npm test"')
+    s.add_argument("--exact", default="", help="exact command")
+    s.set_defaults(fn=cmd_rules)
 
     s = sub.add_parser("log", help="recent events and decisions")
     s.add_argument("-n", type=int, default=20)

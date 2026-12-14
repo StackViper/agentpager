@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from .models import Decision, Event, Kind, Verdict
 from .policy import Policy
 from .presence import Presence
+from .rules import RuleBook, candidate, describe
 from .sessions import Sessions
 from .store import Store
 
@@ -50,6 +51,7 @@ class Broker:
         self.channels: list = []
         self.runner = None  # set by the daemon; channels use it for remote tasks
         self.sessions = Sessions()  # live `agentpager wrap` sessions you can /say to
+        self.rules = RuleBook(store)  # "always allow" rules learned from your answers
         self._pending: dict[str, _Pending] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="channel")
@@ -65,7 +67,10 @@ class Broker:
                 continue
             if local_only and getattr(ch, "remote", True):
                 continue
-            self._pool.submit(self._safe_call, ch, method, *args)
+            try:
+                self._pool.submit(self._safe_call, ch, method, *args)
+            except RuntimeError:  # pool already shut down (daemon stopping)
+                return
 
     @staticmethod
     def _safe_call(ch, method: str, *args) -> None:
@@ -92,7 +97,11 @@ class Broker:
         self.store.add_event(e)
         wait = self.approval_timeout if wait is None else min(wait, self.approval_timeout)
 
-        verdict = self.policy.evaluate(e)
+        verdict = self.policy.evaluate(e)  # hard denies first: no rule can override them
+        if verdict is None:
+            rule = self.rules.match(e)
+            if rule:
+                verdict = Verdict(Decision.ALLOW, f"rule {rule['id']}: {describe(rule)}", "rule")
         if verdict is None and not force_remote and not self.presence.is_away():
             verdict = Verdict(Decision.DEFER, "you're at the laptop — answer locally", "presence")
         if verdict is None and not any(getattr(c, "interactive", False) for c in self.channels):
@@ -104,6 +113,9 @@ class Broker:
                 self._fanout("resolved", e, verdict, local_only=not (force_remote or self.presence.is_away()))
             return verdict
 
+        c = candidate(e)
+        if c:  # lets channels offer "Always allow …" (and nudge after repeated approvals)
+            e.meta["rule"] = {**c, "label": describe(c), "seen": self.rules.times_seen(c)}
         p = _Pending(e)
         with self._lock:
             self._pending[e.id] = p
@@ -123,6 +135,8 @@ class Broker:
 
         if answered and p.verdict:
             verdict = p.verdict
+            if verdict.decision == Decision.ALLOW and c:
+                self.rules.note_approval(c)
         else:
             verdict = Verdict(self.on_timeout, f"no answer within {wait:.0f}s", "timeout")
         self._record(e, verdict)
@@ -137,7 +151,9 @@ class Broker:
             log.info("escalating %s", event_id)
             self._fanout("ask", p.event, escalation=True)
 
-    def resolve(self, event_id: str, decision: Decision | str, by: str, reason: str = "") -> bool:
+    def resolve(self, event_id: str, decision: Decision | str, by: str, reason: str = "",
+                remember: bool = False) -> bool:
+        """First answer wins. `remember` (allow only) also saves an always-allow rule."""
         decision = Decision(decision)
         if decision == Decision.DEFER:
             reason = reason or "sent back to the terminal"
@@ -145,6 +161,11 @@ class Broker:
             p = self._pending.get(event_id)
             if p is None or p.done.is_set():
                 return False
+            suggestion = p.event.meta.get("rule")
+            if remember and decision == Decision.ALLOW and suggestion:
+                fields = {k: suggestion[k] for k in ("agent", "tool", "project", "match", "pattern")}
+                rule = self.rules.add(fields, by)
+                reason = f"and always allowing {describe(rule)} from now on"
             p.verdict = Verdict(decision, reason, by)
             p.done.set()
         return True

@@ -56,5 +56,6 @@ def detail(e: Event, limit: int = 600) -> str:
 
 def verdict_line(v: Verdict) -> str:
     who = f" by {v.by}" if v.by else ""
-    why = f" — {v.reason}" if v.reason and v.by in ("policy", "timeout", "presence", "broker") else ""
+    why = f" — {v.reason}" if v.reason and (v.by in ("policy", "timeout", "presence", "broker", "rule")
+                                            or v.reason.startswith("and always")) else ""
     return f"{DECISION_LABEL[v.decision]}{who}{why} · {time.strftime('%H:%M:%S')}"
