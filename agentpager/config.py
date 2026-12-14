@@ -57,6 +57,10 @@ DEFAULTS: dict = {
             "max_calls_per_hour": 6,
         },
     },
+    "digest": {
+        "at": "09:00",                  # daily morning report ("" = off; /report any time)
+        "send_empty": False,            # also send on quiet days
+    },
     "nightshift": {
         "start_at": "01:00",            # run queued tasks daily at this time ("" = only on demand)
     },

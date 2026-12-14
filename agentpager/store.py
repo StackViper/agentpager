@@ -117,6 +117,19 @@ class Store:
         with self._lock:
             self._db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, value))
 
+    def events_since(self, ts: float) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT e.json, d.decision, d.by FROM events e
+                   LEFT JOIN decisions d ON d.event_id = e.id
+                   WHERE e.ts >= ? ORDER BY e.ts""", (ts,)).fetchall()
+        out = []
+        for ej, decision, by in rows:
+            d = json.loads(ej)
+            d["decision"], d["decided_by"] = decision, by
+            out.append(d)
+        return out
+
     def tasks(self, limit: int = 20) -> list[dict]:
         with self._lock:
             rows = self._db.execute("SELECT json FROM tasks ORDER BY created DESC LIMIT ?", (limit,)).fetchall()

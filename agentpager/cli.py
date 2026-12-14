@@ -159,6 +159,12 @@ def cmd_queue(a) -> int:
     return 0
 
 
+def cmd_report(a) -> int:
+    r = _client().call("GET", "/v1/report")
+    print(f"{r['title']}\n{r['body']}")
+    return 0
+
+
 def cmd_log(a) -> int:
     for e in reversed(_client().call("GET", f"/v1/events?limit={a.n}")["events"]):
         ts = time.strftime("%m-%d %H:%M:%S", time.localtime(e["ts"]))
@@ -430,6 +436,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("args", nargs="*")
     s.add_argument("--agent", default="")
     s.set_defaults(fn=cmd_queue)
+
+    sub.add_parser("report", help="the morning report, right now").set_defaults(fn=cmd_report)
 
     s = sub.add_parser("log", help="recent events and decisions")
     s.add_argument("-n", type=int, default=20)

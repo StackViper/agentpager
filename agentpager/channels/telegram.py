@@ -29,6 +29,7 @@ HELP = """<b>agentpager</b>
 /peek [n] – what an agent is doing right now
 /sessions – live wrapped agents · /say [id] &lt;text&gt; – type into one
 /queue [project task] – night-shift queue · /queue run
+/report – the morning report, right now
 /projects – allow-listed projects
 /rules – your "always allow" rules
 /away · /home · /auto – where approvals go
@@ -370,6 +371,9 @@ class TelegramChannel(Channel):
                     for i, s in enumerate(live[:9], 1)]
             return ("<b>Which one?</b>\n" + "\n".join(rows),
                     [[(f"👀 {i}", f"p|{s['key']}") for i, s in enumerate(live[:9], 1) if len(f"p|{s['key']}") <= 64]])
+        if cmd == "/report":
+            title, body = b.report()
+            return f"<b>{html.escape(title)}</b>\n{html.escape(body)}"
         if cmd == "/queue":
             return self._queue_cmd(rest.strip())
         if cmd == "/sessions":

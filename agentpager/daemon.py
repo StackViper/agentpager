@@ -80,6 +80,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"rules": b.rules.list()})
         if url.path == "/v1/live":
             return self._reply(200, {"sessions": b.live()})
+        if url.path == "/v1/report":
+            title, body = b.report()
+            return self._reply(200, {"title": title, "body": body})
         if url.path == "/v1/queue":
             return self._reply(200, {"items": b.nightshift.list(), "running": b.nightshift.running})
         parts = [unquote(p) for p in url.path.strip("/").split("/")]
@@ -229,6 +232,9 @@ def build(cfg: dict) -> tuple[DaemonServer, Broker]:
     broker.nightshift = NightShift(broker, store, broker.runner, cfg["tasks"]["default_agent"])
     broker.scheduler = Scheduler(store)
     broker.scheduler.daily("nightshift", cfg["nightshift"].get("start_at", ""), broker.nightshift.start)
+    send_empty = bool(cfg["digest"].get("send_empty"))
+    broker.scheduler.daily("digest", cfg["digest"].get("at", ""),
+                           lambda: broker.report(mark_sent=True, send_empty=send_empty))
     for ch in build_channels(cfg):
         broker.add_channel(ch)
     server = DaemonServer((d["host"], d["port"]), broker, config.token(), cfg["tasks"]["default_agent"])

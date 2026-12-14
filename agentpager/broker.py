@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -254,6 +255,21 @@ class Broker:
         from .transcript import tail
 
         return tail(s["transcript"], n)
+
+    # --- morning report ---------------------------------------------------------------
+
+    def report(self, mark_sent: bool = False, send_empty: bool = True) -> tuple[str, str]:
+        """Build the digest since the last one (or 24 h); optionally publish it and move the marker."""
+        from .digest import build
+
+        now = time.time()
+        since = float(self.store.get_kv("digest:last") or now - 86400)
+        title, body, happened = build(self.store, self.runner.projects if self.runner else {}, since, now)
+        if mark_sent:
+            self.store.set_kv("digest:last", str(now))
+            if happened or send_empty:
+                self.publish(Event(agent="agentpager", kind=Kind.INFO, title=title, body=body), force=True)
+        return title, body
 
     def pending(self) -> list[Event]:
         with self._lock:
