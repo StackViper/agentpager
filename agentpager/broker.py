@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from . import diff as diffs
 from .models import Decision, Event, Kind, Verdict
 from .policy import Policy
 from .presence import Presence
@@ -57,6 +59,7 @@ class Broker:
         self.runner = None  # set by the daemon; channels use it for remote tasks
         self.sessions = Sessions()  # live `agentpager wrap` sessions you can /say to
         self.rules = RuleBook(store)  # "always allow" rules learned from your answers
+        self._diffs: OrderedDict[str, str] = OrderedDict()  # event id → diff text (most recent 50)
         self._pending: dict[str, _Pending] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="channel")
@@ -124,6 +127,10 @@ class Broker:
             verdict = Verdict(Decision.ALLOW, f"low risk: {r['why']}", "risk")
             self._record(e, verdict)
             return verdict
+        try:
+            self.attach_diff(e, diffs.for_approval(e))
+        except Exception:
+            log.debug("could not build diff for %s", e.id, exc_info=True)
         c = candidate(e) if r["level"] != "high" else None  # never offer "always" for high risk
         if c:  # lets channels offer "Always allow …" (and nudge after repeated approvals)
             e.meta["rule"] = {**c, "label": describe(c), "seen": self.rules.times_seen(c)}
@@ -180,6 +187,21 @@ class Broker:
             p.verdict = Verdict(decision, reason, by)
             p.done.set()
         return True
+
+    def attach_diff(self, e: Event, text: str | None) -> None:
+        """Keep the diff for 'View diff' buttons; put a one-line stat on the event."""
+        if not text:
+            return
+        with self._lock:
+            self._diffs[e.id] = text
+            while len(self._diffs) > 50:
+                self._diffs.popitem(last=False)
+        e.meta["diffstat"] = diffs.stat(text) or "changes"
+        e.meta["has_diff"] = True
+
+    def diff_for(self, event_id: str) -> str | None:
+        with self._lock:
+            return self._diffs.get(event_id)
 
     def pending(self) -> list[Event]:
         with self._lock:

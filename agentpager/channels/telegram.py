@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.request
 
+from .. import multipart
 from ..models import Decision, Event, Kind, Verdict, new_id
 from .base import Channel, detail, headline, risk_line, verdict_line
 
@@ -53,7 +54,15 @@ def make_api(bot_token: str, opener=urllib.request.urlopen):
         with opener(f"https://api.telegram.org/file/bot{bot_token}/{f['file_path']}", timeout=60) as r:
             return r.read(max_bytes + 1)[:max_bytes]
 
+    def send_document(chat_id: int, filename: str, data: bytes, caption: str = ""):
+        body, ctype = multipart.encode({"chat_id": str(chat_id), "caption": caption[:1000]},
+                                       {"document": (filename, data, "text/x-diff")})
+        req = urllib.request.Request(base + "sendDocument", body, {"Content-Type": ctype}, method="POST")
+        with opener(req, timeout=60) as r:
+            return json.loads(r.read()).get("result")
+
     api.download = download
+    api.send_document = send_document
     return api
 
 
@@ -98,13 +107,15 @@ class TelegramChannel(Channel):
         text = f"<b>{html.escape(headline(e))}</b>"
         if e.kind == Kind.APPROVAL and risk_line(e):
             text += f"\n{html.escape(risk_line(e))}"
+        if e.meta.get("diffstat"):
+            text += f"\n📝 {html.escape(e.meta['diffstat'])}"
         d = detail(e, 1500)
         if d:
             text += f"\n<pre>{html.escape(d)}</pre>" if e.kind == Kind.APPROVAL else f"\n{html.escape(d)}"
         return text
 
     def notify(self, e: Event) -> None:
-        self._send(self._fmt(e))
+        self._send(self._fmt(e), [[("📄 View changes", f"d|{e.id}")]] if e.meta.get("has_diff") else None)
 
     def ask(self, e: Event) -> None:
         text = self._fmt(e)
@@ -114,6 +125,8 @@ class TelegramChannel(Channel):
             if rule.get("seen", 0) >= 2:
                 text += f"\n💡 You've allowed this {rule['seen']} times before."
             buttons.append([(f"♾️ Always allow {rule['label']}"[:60], f"a|{e.id}|always")])
+        if e.meta.get("has_diff"):
+            buttons.append([("📄 View diff", f"d|{e.id}")])
         buttons.append([("↩️ I'll answer at the laptop", f"a|{e.id}|defer")])
         self._send(text + f"\n<i>id {e.id}</i>", buttons, event_id=e.id)
 
@@ -212,6 +225,18 @@ class TelegramChannel(Channel):
             self.api("sendMessage", chat_id=chat_id, parse_mode="HTML", text=f"🎙️ <i>{html.escape(text)}</i>")
         return text
 
+    def _send_diff(self, event_id: str) -> str:
+        text = self.broker.diff_for(event_id)
+        if not text:
+            return "That diff is no longer available"
+        if len(text) <= 3500:
+            self._send(f"<pre>{html.escape(text)}</pre>")
+        else:
+            for chat_id in self.allowed:
+                self.api.send_document(chat_id, f"agentpager-{event_id}.diff", text.encode(),
+                                       caption=f"{len(text.splitlines())} lines")
+        return "Sent"
+
     def _on_button(self, data: str) -> str:
         parts = data.split("|")
         if len(parts) == 3 and parts[0] == "a":
@@ -222,6 +247,8 @@ class TelegramChannel(Channel):
             labels = {"allow": "Allowed ✅", "deny": "Denied ⛔", "defer": "Left for the terminal",
                       "always": "Allowed, and remembered ♾️"}
             return labels[decision] if ok else "Already answered or expired"
+        if len(parts) == 2 and parts[0] == "d":
+            return self._send_diff(parts[1])
         if len(parts) == 3 and parts[0] == "r" and parts[2] == "rm":
             return "Rule removed" if self.broker.rules.remove(parts[1]) else "Already gone"
         if len(parts) == 3 and parts[0] == "t":

@@ -102,7 +102,8 @@ class NtfyChannel(Channel):
         level = (e.meta.get("risk") or {}).get("level", "high")
         self._publish({
             "title": headline(e),
-            "message": "\n".join(x for x in (risk_line(e), detail(e)) if x) or "(no details)",
+            "message": "\n".join(x for x in (risk_line(e), f"📝 {e.meta['diffstat']}" if e.meta.get("diffstat") else "",
+                                              detail(e)) if x) or "(no details)",
             "priority": {"low": 3, "medium": 4, "high": 5}[level],
             "tags": TAGS[Kind.APPROVAL],
             # ntfy shows at most three buttons: "Always" replaces "At laptop" when a rule is possible

@@ -209,7 +209,14 @@ class TaskRunner:
         self.store.upsert_task(task)
         kind = Kind.DONE if task.status == "done" else Kind.ERROR
         title = f"{task.agent} {task.status} task {task.id}"
-        self.broker.publish(Event(agent=task.agent, kind=kind, title=title, body=summary, cwd=cwd), force=True)
+        e = Event(agent=task.agent, kind=kind, title=title, body=summary, cwd=cwd)
+        try:
+            from .diff import for_project
+
+            self.broker.attach_diff(e, for_project(cwd))  # "View changes" on the done message
+        except Exception:
+            log.debug("no diff for task %s", task.id, exc_info=True)
+        self.broker.publish(e, force=True)
 
     @staticmethod
     def _kill(proc: subprocess.Popen) -> None:
