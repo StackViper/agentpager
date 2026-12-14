@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from .models import Decision, Event, Kind, Verdict
 from .policy import Policy
 from .presence import Presence
+from .risk import RiskAssessor
 from .rules import RuleBook, candidate, describe
 from .sessions import Sessions
 from .store import Store
@@ -39,6 +40,8 @@ class Broker:
         approval_timeout: float = 300,
         on_timeout: str = "defer",
         escalate_after: float = 120,
+        risk: RiskAssessor | None = None,
+        auto_allow_low: bool = False,
     ):
         if on_timeout not in ("defer", "deny"):
             raise ValueError("on_timeout must be 'defer' or 'deny' (never 'allow')")
@@ -48,6 +51,8 @@ class Broker:
         self.approval_timeout = approval_timeout
         self.on_timeout = Decision(on_timeout)
         self.escalate_after = escalate_after
+        self.risk = risk or RiskAssessor()  # heuristics always; plain-English via LLM if configured
+        self.auto_allow_low = auto_allow_low
         self.channels: list = []
         self.runner = None  # set by the daemon; channels use it for remote tasks
         self.sessions = Sessions()  # live `agentpager wrap` sessions you can /say to
@@ -113,7 +118,13 @@ class Broker:
                 self._fanout("resolved", e, verdict, local_only=not (force_remote or self.presence.is_away()))
             return verdict
 
-        c = candidate(e)
+        # Going to the phone: explain it first (and maybe skip asking at all).
+        r = e.meta["risk"] = self.risk.assess(e)
+        if self.auto_allow_low and r["heuristic"] == "low" and r["level"] == "low":
+            verdict = Verdict(Decision.ALLOW, f"low risk: {r['why']}", "risk")
+            self._record(e, verdict)
+            return verdict
+        c = candidate(e) if r["level"] != "high" else None  # never offer "always" for high risk
         if c:  # lets channels offer "Always allow …" (and nudge after repeated approvals)
             e.meta["rule"] = {**c, "label": describe(c), "seen": self.rules.times_seen(c)}
         p = _Pending(e)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import os
 import signal
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +16,7 @@ from .broker import Broker
 from .models import Decision, Event
 from .policy import Policy
 from .presence import Presence
+from .risk import RiskAssessor
 from .runners import TaskRunner
 from .store import Store
 
@@ -196,6 +198,9 @@ def build(cfg: dict) -> tuple[DaemonServer, Broker]:
         approval_timeout=d["approval_timeout"],
         on_timeout=d["on_timeout"],
         escalate_after=d["escalate_after"],
+        risk=RiskAssessor(cfg["risk"].get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY", ""),
+                          cfg["risk"].get("model", "claude-haiku-5-5")),
+        auto_allow_low=bool(cfg["risk"].get("auto_allow_low")),
     )
     broker.runner = TaskRunner(broker, store, cfg["projects"], cfg["tasks"]["max_concurrent"],
                                cfg["tasks"]["timeout"], home / "tasks")

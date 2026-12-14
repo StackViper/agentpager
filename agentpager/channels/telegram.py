@@ -16,7 +16,7 @@ import time
 import urllib.request
 
 from ..models import Decision, Event, Kind, Verdict, new_id
-from .base import Channel, detail, headline, verdict_line
+from .base import Channel, detail, headline, risk_line, verdict_line
 
 log = logging.getLogger("agentpager.telegram")
 
@@ -96,6 +96,8 @@ class TelegramChannel(Channel):
     @staticmethod
     def _fmt(e: Event) -> str:
         text = f"<b>{html.escape(headline(e))}</b>"
+        if e.kind == Kind.APPROVAL and risk_line(e):
+            text += f"\n{html.escape(risk_line(e))}"
         d = detail(e, 1500)
         if d:
             text += f"\n<pre>{html.escape(d)}</pre>" if e.kind == Kind.APPROVAL else f"\n{html.escape(d)}"

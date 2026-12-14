@@ -89,8 +89,12 @@ class VoiceChannel(Channel):
             log.info("not calling for %s: %s", e.id, blocked)
             return
         self._calls.append(time.time())
+        action = spoken_action(e)
+        risk = e.meta.get("risk") or {}
+        if risk.get("level") == "high":
+            action += f". Warning, this is high risk: it {risk['why']}"
         cid = self.provider.call_for_approval(self.to_number, {
-            "agent": e.agent, "project": e.project or "your laptop", "action": spoken_action(e),
+            "agent": e.agent, "project": e.project or "your laptop", "action": action,
         })
         log.info("calling %s for %s (conversation %s)", self.to_number, e.id, cid)
         threading.Thread(target=self._await_outcome, args=(e, cid), name=f"voice-{e.id}", daemon=True).start()

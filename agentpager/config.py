@@ -57,6 +57,11 @@ DEFAULTS: dict = {
             "max_calls_per_hour": 6,
         },
     },
+    "risk": {
+        "anthropic_api_key": "",        # optional: plain-English summaries by Claude (else heuristics only)
+        "model": "claude-haiku-5-5",
+        "auto_allow_low": False,        # when away, allow 🟢 low-risk requests without asking
+    },
     "elevenlabs": {
         "api_key": "",                  # also enables Telegram voice notes (speech-to-text)
     },

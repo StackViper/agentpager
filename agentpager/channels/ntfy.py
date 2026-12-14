@@ -21,7 +21,7 @@ import time
 import urllib.request
 
 from ..models import Decision, Event, Kind, Verdict
-from .base import Channel, detail, headline, verdict_line
+from .base import Channel, detail, headline, risk_line, verdict_line
 
 log = logging.getLogger("agentpager.ntfy")
 
@@ -99,10 +99,11 @@ class NtfyChannel(Channel):
         })
 
     def ask(self, e: Event) -> None:
+        level = (e.meta.get("risk") or {}).get("level", "high")
         self._publish({
             "title": headline(e),
-            "message": detail(e) or "(no details)",
-            "priority": PRIORITY[Kind.APPROVAL],
+            "message": "\n".join(x for x in (risk_line(e), detail(e)) if x) or "(no details)",
+            "priority": {"low": 3, "medium": 4, "high": 5}[level],
             "tags": TAGS[Kind.APPROVAL],
             # ntfy shows at most three buttons: "Always" replaces "At laptop" when a rule is possible
             "actions": [
